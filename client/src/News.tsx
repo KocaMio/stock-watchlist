@@ -1,21 +1,21 @@
 import {
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  type PointerEvent as ReactPointerEvent,
+useEffect,
+useMemo,
+useRef,
+useState,
+type PointerEvent as ReactPointerEvent,
 } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "./api";
 import { ManageNewsFiltersModal } from "./dialogs";
 import {
-  fmtDateTime,
-  fmtRelativeTime,
-  type FocusNewsItem,
-  type NewsCategory,
-  type NewsFilterKey,
-  type NewsFilterPref,
-  type NewsItem,
+fmtDateTime,
+fmtRelativeTime,
+type FocusNewsItem,
+type NewsCategory,
+type NewsFilterKey,
+type NewsFilterPref,
+type NewsItem,
 } from "./format";
 
 // 新聞（A 獨立分頁＋B 快訊列）：資料來自 server 的 getNews（RSS 快取
@@ -422,7 +422,7 @@ export function NewsPage() {
 // 焦點快訊（CMoney 研究員）：照籌碼K線「即時焦點」版式——上方編號
 // 01/02/03 最新三則＋查看更多（展開至 10 則），下方日期分組時間軸
 // （左側線與圓點、HH:MM、卡片標題＋右下作者）。點按開 cmnews 原文
-// 並標記已讀。不顯示瀏覽數。
+// 並標記已讀。瀏覽數依使用者決定省略。
 // ---------------------------------------------------------------------------
 
 const taipeiFmt = new Intl.DateTimeFormat("zh-TW", {

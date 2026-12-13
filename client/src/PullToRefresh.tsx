@@ -66,7 +66,7 @@ export function PullToRefresh({
     const begin = (x: number, y: number, target: EventTarget | null): Track | null => {
       if (
         target instanceof Element &&
-        target.closest("input, textarea, select, [data-modal-sheet]")
+        target.closest("input, textarea, select, [data-modal-sheet], [data-no-pull-refresh]")
       ) {
         return null;
       }

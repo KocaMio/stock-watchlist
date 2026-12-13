@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { Suspense, lazy, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { RefreshStatusLine, SafeAreaTopScrim, setFailureNoticeText } from "@hatch/space-sdk/client";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
@@ -10,20 +10,20 @@ import { NewsPage, NewsTicker, useNewsRefresh } from "./News";
 import { PullToRefresh } from "./PullToRefresh";
 import { Switch } from "./Switch";
 import {
-  AddByImageModal,
-  CreateTabModal,
-  EditHoldingModal,
-  ManageTabsModal,
-  RemoveStockModal,
-  SortModal,
+AddByImageModal,
+CreateTabModal,
+EditHoldingModal,
+ManageTabsModal,
+RemoveStockModal,
+SortModal,
 } from "./dialogs";
 import {
-  DEFAULT_SORT_PREF,
-  isSortKey,
-  sortButtonLabel,
-  sortOptionsFor,
-  sortStocks,
-  type SortPref,
+DEFAULT_SORT_PREF,
+isSortKey,
+sortButtonLabel,
+sortOptionsFor,
+sortStocks,
+type SortPref,
 } from "./sort";
 import {
 computePnl,
@@ -38,11 +38,16 @@ unitLabel,
 type StockRow,
 type TabInfo,
 } from "./format";
+// Three.js 只在切到 3D 全景時才載入，2D 清單不付這個成本。
+const Terrain3D = lazy(() =>
+  import("./Terrain3D").then((m) => ({ default: m.Terrain3D })),
+);
 
 setFailureNoticeText((_error, message) => `操作失敗：${message}`);
 
 const FIELDS = actionFields<typeof Actions>();
 const TAB_STORAGE_KEY = "gu-piao-kan-pan:selected-tab";
+const VIEW_STORAGE_KEY = "gu-piao-kan-pan:holdings-view";
 const SORT_STORAGE_KEY = "gu-piao-kan-pan:sort-prefs";
 
 /** 每分頁的檢視排序偏好（tabId → pref），localStorage 持久化。 */
@@ -229,6 +234,25 @@ function Overview({
   const visibleTabs = tabs.filter((t) => !t.hidden);
   // 快訊列關閉後本次開啟期間不再顯示，重開 app 恢復（不持久化）。
   const [tickerDismissed, setTickerDismissed] = useState(false);
+  // 庫存清單的檢視模式：2D 清單或 3D 持股全景（海空剖面：漲船/直升機/戰鬥機/火箭、跌潛水艇），記住上次選擇。
+  // 3D 只在庫存清單出現、不顯示任何金額；其他分頁維持清單。
+  const [holdingsView, setHoldingsView] = useState<"list" | "terrain">(() => {
+    try {
+      const stored = window.localStorage.getItem(VIEW_STORAGE_KEY);
+      return stored === "terrain" || stored === "city" ? "terrain" : "list";
+    } catch {
+      return "list";
+    }
+  });
+  const setHoldingsViewPersisted = (view: "list" | "terrain") => {
+    setHoldingsView(view);
+    try {
+      window.localStorage.setItem(VIEW_STORAGE_KEY, view);
+    } catch {
+      // localStorage 不可用時只保留本次選擇。
+    }
+  };
+  const showTerrain = isHoldings && holdingsView === "terrain";
 
   const sortOptions = sortOptionsFor(isHoldings);
   const storedPref =
@@ -597,6 +621,43 @@ function Overview({
             <span className="min-w-0 truncate text-sm text-[var(--dim)]">{activeTab?.name ?? ""}</span>
           )}
           <div className="flex shrink-0 items-center gap-2">
+            {isHoldings && (
+              <div
+                role="group"
+                aria-label="庫存檢視模式"
+                className="flex overflow-hidden rounded-lg border border-[var(--border)]"
+              >
+                <button
+                  type="button"
+                  aria-pressed={!showTerrain}
+                  onClick={() => setHoldingsViewPersisted("list")}
+                  className={`min-h-9 px-3 text-sm ${
+                    !showTerrain
+                      ? "bg-[var(--accent)] font-medium text-[var(--on-accent)]"
+                      : "bg-[var(--surface)] text-[var(--dim)]"
+                  }`}
+                >
+                  清單
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={showTerrain}
+                  aria-label="3D 持股全景"
+                  onClick={() => {
+                    setOpenCardId(null);
+                    setHoldingsViewPersisted("terrain");
+                  }}
+                  className={`min-h-9 px-3 text-sm ${
+                    showTerrain
+                      ? "bg-[var(--accent)] font-medium text-[var(--on-accent)]"
+                      : "bg-[var(--surface)] text-[var(--dim)]"
+                  }`}
+                >
+                  3D 全景
+                </button>
+              </div>
+            )}
+            {!showTerrain && (
             <button
               type="button"
               onClick={() => {
@@ -614,6 +675,7 @@ function Overview({
               <span aria-hidden="true">⇅</span>
               {sortButtonLabel(sortPref)}
             </button>
+            )}
           </div>
         </div>
 
@@ -631,7 +693,7 @@ function Overview({
           className="mt-1 text-sm text-[var(--dim)]"
         />
 
-        {isHoldings && showPnl && totals && (
+        {isHoldings && !showTerrain && showPnl && totals && (
           <section
             aria-label="總損益彙總"
             className="mt-3 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4"
@@ -657,7 +719,7 @@ function Overview({
           </section>
         )}
 
-        {activeTab && <AddStockBar tab={activeTab} />}
+        {activeTab && !showTerrain && <AddStockBar tab={activeTab} />}
 
         {(tabsPending || itemsQuery.isPending) && (
           <p className="py-10 text-center text-[var(--dim)]">載入報價中…</p>
@@ -688,6 +750,26 @@ function Overview({
             {sortHint}
           </p>
         )}
+        {showTerrain && stocks.length > 0 && (
+          <Suspense
+            fallback={
+              <p className="mt-3 flex items-center justify-center rounded-xl border border-[var(--border)] bg-[var(--surface)] text-sm text-[var(--dim)]" style={{ height: "min(62dvh, 600px)", minHeight: 380 }}>
+                載入 3D 全景中…
+              </p>
+            }
+          >
+          <Terrain3D
+            stocks={displayedStocks}
+            onSelect={(itemId) =>
+              onSelectItem(
+                itemId,
+                displayedStocks.map((s) => ({ id: s.id, name: s.name, code: s.code })),
+              )
+            }
+          />
+          </Suspense>
+        )}
+        {!showTerrain && (
         <ul ref={listRef} className="mt-3 space-y-2">
           {displayedStocks.map((stock, index) => {
             const isDragSource = dragRender?.id === stock.id;
@@ -738,6 +820,7 @@ function Overview({
             );
           })}
         </ul>
+        )}
           </>
         )}
         </PullToRefresh>

@@ -757,6 +757,10 @@ const widgetRowSchema = z.object({
   changePct: z.number().nullable(),
   // 近 30 天收盤走勢，min-max 正規化到 0..1；資料不足（<2 點）為空陣列。
   spark: z.array(z.number()),
+  // 市值權重相對值：sqrt(市值/最大市值) 正規化到 0..1，只給大型
+  // widget 方塊城市排位置（大的放後排中央），不回傳任何金額；
+  // 方塊長度由 client 依漲跌幅計算。
+  heightRatio: z.number(),
 });
 
 const widgetSummarySchema = z.object({
@@ -800,6 +804,7 @@ async function buildWidgetSummary(ctx: Ctx): Promise<WidgetSummaryOut> {
     changePct: number | null;
     spark: number[];
     contribution: number; // 排序用，不回傳
+    marketValue: number; // 只用來算 heightRatio，不回傳
   }
   const calcs: RowCalc[] = [];
 
@@ -818,10 +823,12 @@ async function buildWidgetSummary(ctx: Ctx): Promise<WidgetSummaryOut> {
       changePct: s.quote.changePct,
       spark: normalizeSpark(s.quote.spark),
       contribution,
+      marketValue: s.quote.price != null ? s.shares * s.quote.price : 0,
     });
   }
 
   calcs.sort((a, b) => Math.abs(b.contribution) - Math.abs(a.contribution));
+  const maxMarketValue = calcs.reduce((m, c) => Math.max(m, c.marketValue), 0);
 
   return {
     count: calcs.length,
@@ -836,6 +843,8 @@ async function buildWidgetSummary(ctx: Ctx): Promise<WidgetSummaryOut> {
       name: c.name,
       changePct: c.changePct,
       spark: c.spark,
+      heightRatio:
+        maxMarketValue > 0 ? Math.sqrt(c.marketValue / maxMarketValue) : 0,
     })),
   };
 }

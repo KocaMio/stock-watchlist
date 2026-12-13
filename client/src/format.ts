@@ -129,6 +129,104 @@ export function trendColor(n: number | null | undefined): string {
   return n > 0 ? "var(--up)" : "var(--down)";
 }
 
+export interface VerticalRange {
+  /** 畫面上限（漲幅%，含留白；至少在海平面 0 以上）。 */
+  top: number;
+  /** 畫面下限（跌幅%，含留白；至少在海平面 0 以下）。 */
+  bottom: number;
+  span: number;
+  /** 海平面在畫面高度中的位置（0=頂、1=底）。 */
+  seaFraction: number;
+}
+
+/**
+ * 海空剖面的動態垂直範圍：以當日持股的最大漲幅與最大跌幅為上下限，
+ * 再加一點留白（約跨距的 12%），不固定 ±10% 全距。全跌日時海面
+ * 以上只留一小條天空、全漲時水下只留一小條，不浪費空間。範圍太小
+ * （例如全部 ±0.5%）時給最小跨距，避免過度放大。漲跌幅以 ±10% 封頂。
+ */
+export function verticalRangeFor(
+  changePcts: readonly (number | null | undefined)[],
+): VerticalRange {
+  const values = changePcts
+    .filter((v): v is number => v != null && Number.isFinite(v))
+    .map((v) => Math.max(-10, Math.min(10, v)));
+  if (values.length === 0) {
+    return { top: 6, bottom: -6, span: 12, seaFraction: 0.5 };
+  }
+  const rawTop = Math.max(0, ...values);
+  const rawBottom = Math.min(0, ...values);
+  const pad = Math.min(1.4, Math.max(0.55, (rawTop - rawBottom) * 0.12));
+  let top = rawTop + pad;
+  let bottom = rawBottom - pad;
+  const MIN_SPAN = 3;
+  if (top - bottom < MIN_SPAN) {
+    const grow = (MIN_SPAN - (top - bottom)) / 2;
+    top += grow;
+    bottom -= grow;
+  }
+  const span = top - bottom;
+  return { top, bottom, span, seaFraction: top / span };
+}
+
+function lerpHex(a: string, b: string, t: number): string {
+  const pa = [1, 3, 5].map((i) => parseInt(a.slice(i, i + 2), 16));
+  const pb = [1, 3, 5].map((i) => parseInt(b.slice(i, i + 2), 16));
+  const mixed = pa.map((v, i) =>
+    Math.round(v + ((pb[i] ?? v) - v) * t)
+      .toString(16)
+      .padStart(2, "0"),
+  );
+  return `#${mixed.join("")}`;
+}
+
+/**
+ * 海空剖面在某個漲跌幅高度/深度的背景色：天空越往上越深、接近
+ * 太空，海水越往下越暗。動態範圍縮放時用實際漲跌幅取色，小漲的
+ * 天空頂端仍是淺藍、淺跌的水底仍是透亮藍，不會假裝到太空/深海。
+ */
+export function seaAirColorAt(pct: number, dark = false): string {
+  const sky: [number, string][] = dark
+    ? [
+        [0, "#2a6ea3"],
+        [3, "#17507e"],
+        [6, "#0d2a52"],
+        [10, "#04081c"],
+      ]
+    : [
+        [0, "#bfe3f2"],
+        [3, "#4a90c4"],
+        [6, "#16406e"],
+        [10, "#060b26"],
+      ];
+  const sea: [number, string][] = dark
+    ? [
+        [0, "#0d4a78"],
+        [-4, "#062c4e"],
+        [-10, "#03182e"],
+      ]
+    : [
+        [0, "#2e7fb8"],
+        [-2, "#1a6a9e"],
+        [-4, "#0d4a78"],
+        [-7, "#062c4e"],
+        [-10, "#04182e"],
+      ];
+  const stops = pct >= 0 ? sky : sea;
+  const value = Math.max(-10, Math.min(10, pct));
+  for (let i = 0; i < stops.length - 1; i++) {
+    const [p0, c0] = stops[i] ?? [0, "#000000"];
+    const [p1, c1] = stops[i + 1] ?? [p0, c0];
+    const lo = Math.min(p0, p1);
+    const hi = Math.max(p0, p1);
+    if (value >= lo && value <= hi) {
+      const t = p1 === p0 ? 0 : (value - p0) / (p1 - p0);
+      return lerpHex(c0, c1, t);
+    }
+  }
+  return stops[stops.length - 1]?.[1] ?? "#000000";
+}
+
 export interface Pnl {
   marketValue: number;
   cost: number;

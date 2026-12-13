@@ -1,21 +1,21 @@
 import {
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  type KeyboardEvent as ReactKeyboardEvent,
-  type PointerEvent as ReactPointerEvent,
+useEffect,
+useMemo,
+useRef,
+useState,
+type KeyboardEvent as ReactKeyboardEvent,
+type PointerEvent as ReactPointerEvent,
 } from "react";
 import {
-  fmtDayLabel,
-  fmtInt,
-  fmtPct,
-  fmtPrice,
-  fmtSigned,
-  trendClass,
-  trendColor,
-  type Bar,
-  type ChipsDay,
+fmtDayLabel,
+fmtInt,
+fmtPct,
+fmtPrice,
+fmtSigned,
+trendClass,
+trendColor,
+type Bar,
+type ChipsDay,
 } from "./format";
 
 // ---------------------------------------------------------------------------
