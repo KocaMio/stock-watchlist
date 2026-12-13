@@ -1,0 +1,1345 @@
+import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { RefreshStatusLine, SafeAreaTopScrim, setFailureNoticeText } from "@hatch/space-sdk/client";
+import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
+import type { Actions } from "../../server/src/actions";
+import { api } from "./api";
+import { Sparkline } from "./charts";
+import { DetailPage } from "./Detail";
+import { NewsPage, NewsTicker, useNewsRefresh } from "./News";
+import { PullToRefresh } from "./PullToRefresh";
+import { Switch } from "./Switch";
+import {
+  AddByImageModal,
+  CreateTabModal,
+  EditHoldingModal,
+  ManageTabsModal,
+  RemoveStockModal,
+  SortModal,
+} from "./dialogs";
+import {
+  DEFAULT_SORT_PREF,
+  isSortKey,
+  sortButtonLabel,
+  sortOptionsFor,
+  sortStocks,
+  type SortPref,
+} from "./sort";
+import {
+computePnl,
+fmtInt,
+fmtPct,
+fmtPrice,
+fmtQuoteTime,
+fmtSigned,
+fmtSignedInt,
+trendClass,
+unitLabel,
+type StockRow,
+type TabInfo,
+} from "./format";
+
+setFailureNoticeText((_error, message) => `操作失敗：${message}`);
+
+const FIELDS = actionFields<typeof Actions>();
+const TAB_STORAGE_KEY = "gu-piao-kan-pan:selected-tab";
+const SORT_STORAGE_KEY = "gu-piao-kan-pan:sort-prefs";
+
+/** 每分頁的檢視排序偏好（tabId → pref），localStorage 持久化。 */
+function loadSortPrefs(): Record<number, SortPref> {
+  try {
+    const raw = window.localStorage.getItem(SORT_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const prefs: Record<number, SortPref> = {};
+    for (const [tabId, value] of Object.entries(parsed)) {
+      const id = Number(tabId);
+      if (!Number.isInteger(id) || typeof value !== "object" || value == null) continue;
+      const { key, dir } = value as { key?: unknown; dir?: unknown };
+      if (isSortKey(key)) prefs[id] = { key, dir: dir === "asc" ? "asc" : "desc" };
+    }
+    return prefs;
+  } catch {
+    return {};
+  }
+}
+
+/** 長按拖曳排序的一次拖曳工作階段（DOM 順序不動，靠 transform 讓位）。 */
+interface DragSession {
+  id: number;
+  tabId: number;
+  orderIds: number[];
+  startIndex: number;
+  targetIndex: number;
+  startClientY: number;
+  startScrollY: number;
+  lastClientY: number;
+  dy: number;
+  heights: number[];
+  tops: number[];
+  gap: number;
+}
+
+export function App() {
+  // 詳細頁導覽：進入時凍結來源分頁當下的顯示順序（手動或檢視排序），
+  // 左右滑在這份順序裡切換上一支/下一支；scrollY 是離開列表時的捲動
+  // 位置，返回時還原。
+  const [detail, setDetail] = useState<{
+    items: { id: number; name: string; code: string }[];
+    index: number;
+    scrollY: number;
+  } | null>(null);
+  const restoreScrollRef = useRef<number | null>(null);
+  // 「顯示損益」是庫存清單內的純手動開關，預設關閉、不自動隱藏，
+  // 與 widget 完全脫鉤（widget 永遠不顯示金額）。自選類分頁不顯示損益。
+  const [showPnl, setShowPnl] = useState(false);
+  const [selectedTabId, setSelectedTabId] = useState<number | null>(() => {
+    try {
+      const stored = window.localStorage.getItem(TAB_STORAGE_KEY);
+      const parsed = stored ? Number(stored) : NaN;
+      return Number.isInteger(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  });
+
+  const tabsQuery = useQuery({
+    queryKey: ["tabs"],
+    queryFn: () => api.listTabs({}),
+  });
+  const tabs = tabsQuery.data?.tabs ?? [];
+  const visibleTabs = tabs.filter((t) => !t.hidden);
+  // 首次開啟停在庫存清單（庫存被隱藏則第一個可見分頁）；記住的分頁
+  // 已被隱藏或刪除時，fallback 到第一個可見分頁。
+  const activeTab =
+    visibleTabs.find((t) => t.id === selectedTabId) ??
+    (selectedTabId == null
+      ? (visibleTabs.find((t) => t.kind === "holdings") ?? visibleTabs[0])
+      : visibleTabs[0]) ??
+    null;
+
+  const selectTab = (tabId: number) => {
+    setSelectedTabId(tabId);
+    try {
+      window.localStorage.setItem(TAB_STORAGE_KEY, String(tabId));
+    } catch {
+      // localStorage 不可用時只保留本次選擇。
+    }
+  };
+
+  const openDetail = (
+    itemId: number,
+    orderedItems: { id: number; name: string; code: string }[],
+  ) => {
+    const index = orderedItems.findIndex((i) => i.id === itemId);
+    setDetail({
+      items: index >= 0 ? orderedItems : [{ id: itemId, name: "", code: "" }],
+      index: Math.max(0, index),
+      scrollY: window.scrollY,
+    });
+  };
+
+  const closeDetail = () => {
+    restoreScrollRef.current = detail?.scrollY ?? null;
+    setDetail(null);
+  };
+
+  // 返回列表後還原進入詳細頁前的捲動位置（列表資料走快取、立即渲染，
+  // 等兩幀讓版面穩定再捲）。
+  useEffect(() => {
+    if (detail != null || restoreScrollRef.current == null) return;
+    const y = restoreScrollRef.current;
+    restoreScrollRef.current = null;
+    const raf = window.requestAnimationFrame(() => {
+      window.requestAnimationFrame(() => window.scrollTo(0, y));
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [detail]);
+
+  if (detail != null) {
+    return (
+      <DetailPage
+        items={detail.items}
+        index={detail.index}
+        showPnl={showPnl && activeTab?.kind === "holdings"}
+        onIndexChange={(index) =>
+          setDetail((prev) =>
+            prev == null
+              ? prev
+              : { ...prev, index: Math.min(prev.items.length - 1, Math.max(0, index)) },
+          )
+        }
+        onBack={closeDetail}
+      />
+    );
+  }
+  return (
+    <Overview
+      tabs={tabs}
+      tabsPending={tabsQuery.isPending}
+      tabsError={tabsQuery.error}
+      activeTab={activeTab}
+      onSelectTab={selectTab}
+      showPnl={showPnl}
+      onTogglePnl={setShowPnl}
+      onSelectItem={openDetail}
+    />
+  );
+}
+
+function Overview({
+  tabs,
+  tabsPending,
+  tabsError,
+  activeTab,
+  onSelectTab,
+  showPnl,
+  onTogglePnl,
+  onSelectItem,
+}: {
+  tabs: TabInfo[];
+  tabsPending: boolean;
+  tabsError: unknown;
+  activeTab: TabInfo | null;
+  onSelectTab: (tabId: number) => void;
+  showPnl: boolean;
+  onTogglePnl: (next: boolean) => void;
+  onSelectItem: (
+    itemId: number,
+    orderedItems: { id: number; name: string; code: string }[],
+  ) => void;
+}) {
+  const queryClient = useQueryClient();
+  const [createOpen, setCreateOpen] = useState(false);
+  const [manageOpen, setManageOpen] = useState(false);
+  // 左滑露出的操作按鈕一次只開一張；切換分頁或點卡片以外的地方就關閉。
+  const [openCardId, setOpenCardId] = useState<number | null>(null);
+  const [sortOpen, setSortOpen] = useState(false);
+  const [sortPrefs, setSortPrefs] = useState<Record<number, SortPref>>(loadSortPrefs);
+  // 正在按住/滑動的卡片；操作中不重新排序，避免卡片在手指下跳動。
+  const [interactingId, setInteractingId] = useState<number | null>(null);
+  const [sortHint, setSortHint] = useState("");
+  // 下拉刷新後，等新報價進來再重新排序（背景自動更新只更新數值、不重排）。
+  const [pendingResort, setPendingResort] = useState<number | null>(null);
+  const sortHintTimer = useRef<number | null>(null);
+  const isHoldings = activeTab?.kind === "holdings";
+  const isNews = activeTab?.kind === "news";
+  const newsTab = tabs.find((t) => t.kind === "news") ?? null;
+  // 分頁列只顯示可見分頁；編輯 sheet 看得到全部（含隱藏）。
+  const visibleTabs = tabs.filter((t) => !t.hidden);
+  // 快訊列關閉後本次開啟期間不再顯示，重開 app 恢復（不持久化）。
+  const [tickerDismissed, setTickerDismissed] = useState(false);
+
+  const sortOptions = sortOptionsFor(isHoldings);
+  const storedPref =
+    activeTab != null ? (sortPrefs[activeTab.id] ?? DEFAULT_SORT_PREF) : DEFAULT_SORT_PREF;
+  // 存下來的排序若不適用於這個分頁（或損益%但顯示損益關閉），一律退回手動，
+  // 避免排序順序洩漏損益資訊。
+  const sortPref: SortPref =
+    sortOptions.some((o) => o.key === storedPref.key) &&
+    !(storedPref.key === "pnlPct" && !showPnl)
+      ? storedPref
+      : DEFAULT_SORT_PREF;
+  const isManualSort = sortPref.key === "manual";
+
+  const setSortPref = (pref: SortPref) => {
+    if (activeTab == null) return;
+    setSortPrefs((prev) => {
+      const next = { ...prev, [activeTab.id]: pref };
+      try {
+        window.localStorage.setItem(SORT_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // localStorage 不可用時只保留本次選擇。
+      }
+      return next;
+    });
+  };
+
+  // 排序中途關閉「顯示損益」：損益%排序自動切回手動排序並存回。
+  useEffect(() => {
+    if (isHoldings && !showPnl && storedPref.key === "pnlPct") {
+      setSortPref(DEFAULT_SORT_PREF);
+    }
+    // setSortPref 只依 activeTab 寫入，storedPref/showPnl 變化時檢查即可。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isHoldings, showPnl, storedPref.key, activeTab?.id]);
+
+  const showSortHint = () => {
+    setSortHint("切回手動排序才能拖曳排序");
+    if (sortHintTimer.current != null) window.clearTimeout(sortHintTimer.current);
+    sortHintTimer.current = window.setTimeout(() => setSortHint(""), 2500);
+  };
+  useEffect(
+    () => () => {
+      if (sortHintTimer.current != null) window.clearTimeout(sortHintTimer.current);
+    },
+    [],
+  );
+
+  useEffect(() => {
+    setOpenCardId(null);
+  }, [activeTab?.id]);
+
+  useEffect(() => {
+    if (openCardId == null) return;
+    const closeOnOutside = (e: PointerEvent) => {
+      const target = e.target as Element | null;
+      if (!target?.closest?.("[data-stock-card]")) setOpenCardId(null);
+    };
+    document.addEventListener("pointerdown", closeOnOutside);
+    return () => document.removeEventListener("pointerdown", closeOnOutside);
+  }, [openCardId]);
+
+  const itemsQuery = useQuery({
+    queryKey: ["tab-items", activeTab?.id],
+    queryFn: () => api.listTabItems({ tabId: activeTab?.id ?? -1 }),
+    enabled: activeTab != null && !isNews,
+    refetchInterval: 60_000,
+  });
+  const refresh = useMutation({
+    mutationFn: async () => await api.refreshTabQuotes({ tabId: activeTab?.id ?? -1 }),
+    onSuccess: () => setPendingResort(itemsQuery.dataUpdatedAt),
+    onError: () => {},
+    onSettled: () => queryClient.invalidateQueries({ queryKey: ["tab-items", activeTab?.id] }),
+  });
+  // 下拉刷新（無刷新按鈕）：新聞分頁重抓 RSS，股票分頁繞過快取刷新報價。
+  const newsRefresh = useNewsRefresh();
+  const pullRefreshing = isNews ? newsRefresh.isPending : refresh.isPending;
+  const handlePullRefresh = () => {
+    if (isNews) newsRefresh.mutate();
+    else if (activeTab != null) refresh.mutate();
+  };
+
+  const stocks = itemsQuery.data?.items ?? [];
+  const totals = useMemo(() => {
+    if (!isHoldings) return null;
+    let cost = 0;
+    let marketValue = 0;
+    let count = 0;
+    for (const s of stocks) {
+      const pnl = computePnl(s.shares, s.costPrice, s.quote?.price);
+      if (pnl) {
+        cost += pnl.cost;
+        marketValue += pnl.marketValue;
+        count++;
+      }
+    }
+    if (count === 0) return null;
+    const pnl = marketValue - cost;
+    return { cost, marketValue, pnl, pnlPct: cost !== 0 ? (pnl / cost) * 100 : 0, count };
+  }, [stocks, isHoldings]);
+
+  // ---- 長按拖曳排序 ----
+  // 拖曳中不動 DOM 順序（避免 pointer capture 因節點搬移被釋放）：
+  // 被拖的卡跟著手指 translateY，其他卡依目標位置 translateY 讓位，
+  // 放開才把新順序樂觀寫入快取並存回 server（每分頁各自的 sort_order）。
+  const listRef = useRef<HTMLUListElement | null>(null);
+  const dragRef = useRef<DragSession | null>(null);
+  const [dragRender, setDragRender] = useState<{
+    id: number;
+    startIndex: number;
+    targetIndex: number;
+    dy: number;
+    shift: number;
+  } | null>(null);
+  const [reorderError, setReorderError] = useState("");
+
+  const reorder = useMutation({
+    mutationFn: async (v: { tabId: number; itemIds: number[] }) =>
+      await api.reorderTabItems(v),
+    onError: (e, v) => {
+      setReorderError(e instanceof Error ? e.message : "排序儲存失敗，已回復原順序");
+      queryClient.invalidateQueries({ queryKey: ["tab-items", v.tabId] });
+    },
+  });
+
+  const applyOrder = (tabId: number, itemIds: number[]) => {
+    setReorderError("");
+    queryClient.setQueryData(
+      ["tab-items", tabId],
+      (old: typeof itemsQuery.data) => {
+        if (!old) return old;
+        const byId = new Map(old.items.map((i) => [i.id, i]));
+        const items = itemIds
+          .map((id) => byId.get(id))
+          .filter((i): i is StockRow => i != null);
+        return items.length === old.items.length ? { ...old, items } : old;
+      },
+    );
+    reorder.mutate({ tabId, itemIds });
+  };
+
+  const updateDrag = (clientY: number) => {
+    const drag = dragRef.current;
+    if (!drag) return;
+    drag.lastClientY = clientY;
+    const s = drag.startIndex;
+    const last = drag.orderIds.length - 1;
+    const minDy = -((drag.tops[s] ?? 0) - (drag.tops[0] ?? 0));
+    const maxDy =
+      (drag.tops[last] ?? 0) +
+      (drag.heights[last] ?? 0) -
+      ((drag.tops[s] ?? 0) + (drag.heights[s] ?? 0));
+    const rawDy = clientY - drag.startClientY + (window.scrollY - drag.startScrollY);
+    drag.dy = Math.min(maxDy, Math.max(minDy, rawDy));
+    const center = (drag.tops[s] ?? 0) + (drag.heights[s] ?? 0) / 2 + drag.dy;
+    let target = s;
+    for (let i = 0; i < drag.orderIds.length; i++) {
+      if (i === s) continue;
+      const otherCenter = (drag.tops[i] ?? 0) + (drag.heights[i] ?? 0) / 2;
+      if (i > s && center > otherCenter) target = Math.max(target, i);
+      if (i < s && center < otherCenter) target = Math.min(target, i);
+    }
+    drag.targetIndex = target;
+    setDragRender({
+      id: drag.id,
+      startIndex: s,
+      targetIndex: target,
+      dy: drag.dy,
+      shift: (drag.heights[s] ?? 0) + drag.gap,
+    });
+  };
+
+  const startDrag = (id: number, clientY: number) => {
+    // 長按拖曳只在手動排序模式可用，檢視排序不動手動順序。
+    if (activeTab == null || stocks.length < 2 || !isManualSort) return;
+    const cards = listRef.current?.querySelectorAll<HTMLElement>(
+      ":scope > li[data-stock-card]",
+    );
+    if (!cards || cards.length !== stocks.length) return;
+    const rects = Array.from(cards, (el) => el.getBoundingClientRect());
+    const startIndex = stocks.findIndex((s) => s.id === id);
+    if (startIndex < 0) return;
+    const heights = rects.map((r) => r.height);
+    const tops = rects.map((r) => r.top);
+    const gap =
+      startIndex < rects.length - 1
+        ? (tops[startIndex + 1] ?? 0) - (tops[startIndex] ?? 0) - (heights[startIndex] ?? 0)
+        : startIndex > 0
+          ? (tops[startIndex] ?? 0) - (tops[startIndex - 1] ?? 0) - (heights[startIndex - 1] ?? 0)
+          : 8;
+    dragRef.current = {
+      id,
+      tabId: activeTab.id,
+      orderIds: stocks.map((s) => s.id),
+      startIndex,
+      targetIndex: startIndex,
+      startClientY: clientY,
+      startScrollY: window.scrollY,
+      lastClientY: clientY,
+      dy: 0,
+      heights,
+      tops,
+      gap: Math.max(0, gap),
+    };
+    setOpenCardId(null);
+    setDragRender({
+      id,
+      startIndex,
+      targetIndex: startIndex,
+      dy: 0,
+      shift: (heights[startIndex] ?? 0) + Math.max(0, gap),
+    });
+  };
+
+  const endDrag = (commit: boolean) => {
+    const drag = dragRef.current;
+    dragRef.current = null;
+    setDragRender(null);
+    if (!drag || !commit || drag.targetIndex === drag.startIndex) return;
+    const next = [...drag.orderIds];
+    const [moved] = next.splice(drag.startIndex, 1);
+    if (moved == null) return;
+    next.splice(drag.targetIndex, 0, moved);
+    applyOrder(drag.tabId, next);
+  };
+
+  const keyboardMove = (id: number, delta: number) => {
+    if (activeTab == null) return;
+    if (!isManualSort) {
+      showSortHint();
+      return;
+    }
+    const ids = stocks.map((s) => s.id);
+    const from = ids.indexOf(id);
+    const to = from + delta;
+    if (from < 0 || to < 0 || to >= ids.length) return;
+    const next = [...ids];
+    const [moved] = next.splice(from, 1);
+    if (moved == null) return;
+    next.splice(to, 0, moved);
+    applyOrder(activeTab.id, next);
+  };
+
+  // 拖曳中：擋下 touchmove 預設捲動（touch-action 在手勢開始後改了也沒用），
+  // 並在手指靠近畫面上下邊緣時自動捲動，方便跨螢幕排序。
+  const isDragging = dragRender != null;
+  useEffect(() => {
+    if (!isDragging) return;
+    const preventScroll = (e: TouchEvent) => e.preventDefault();
+    document.addEventListener("touchmove", preventScroll, { passive: false });
+    let raf = 0;
+    const tick = () => {
+      const drag = dragRef.current;
+      if (drag) {
+        const edge = 110;
+        const y = drag.lastClientY;
+        let speed = 0;
+        if (y < edge) speed = -Math.ceil(((edge - y) / edge) * 14);
+        else if (y > window.innerHeight - edge)
+          speed = Math.ceil(((y - (window.innerHeight - edge)) / edge) * 14);
+        if (speed !== 0) {
+          window.scrollBy(0, speed);
+          updateDrag(drag.lastClientY);
+        }
+      }
+      raf = window.requestAnimationFrame(tick);
+    };
+    raf = window.requestAnimationFrame(tick);
+    return () => {
+      document.removeEventListener("touchmove", preventScroll);
+      window.cancelAnimationFrame(raf);
+    };
+    // updateDrag 只讀 ref 與 setState，拖曳期間固定即可。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isDragging]);
+
+  // ---- 檢視排序（凍結順序）----
+  // 顯示順序凍結成 id 清單：背景自動更新（60 秒）只更新卡片數值、不重排，
+  // 避免閱讀/捲動中卡片跳動。重新排序的時機：切換排序方式或方向、切分頁、
+  // 增刪股票、下拉刷新且新報價已進來。左滑開啟、手指按住卡片或拖曳中
+  // 一律延後到操作結束才套用新順序。
+  const [frozenOrder, setFrozenOrder] = useState<{
+    tabId: number;
+    prefKey: string;
+    ids: number[];
+  } | null>(null);
+  const prefKey = `${sortPref.key}:${sortPref.dir}`;
+  const stockIds = stocks.map((s) => s.id);
+  const sameIdSet =
+    frozenOrder != null &&
+    frozenOrder.ids.length === stockIds.length &&
+    frozenOrder.ids.every((id) => stockIds.includes(id));
+  const frozenValid =
+    frozenOrder != null &&
+    activeTab != null &&
+    frozenOrder.tabId === activeTab.id &&
+    frozenOrder.prefKey === prefKey &&
+    sameIdSet &&
+    // 手動模式下保存順序變了（拖曳/套用）要立刻反映。
+    !(isManualSort && frozenOrder.ids.some((id, i) => id !== stockIds[i]));
+  const interacting = openCardId != null || interactingId != null || isDragging;
+
+  useEffect(() => {
+    if (activeTab == null || stocks.length === 0 || interacting) return;
+    const resortReady =
+      pendingResort != null && itemsQuery.dataUpdatedAt > pendingResort;
+    if (!frozenValid || resortReady) {
+      setFrozenOrder({
+        tabId: activeTab.id,
+        prefKey,
+        ids: sortStocks(stocks, sortPref).map((s) => s.id),
+      });
+      if (resortReady) setPendingResort(null);
+    }
+    // stocks 每次報價更新都是新陣列；只在上述時機重算，數值變化不觸發。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    activeTab?.id,
+    prefKey,
+    frozenValid,
+    pendingResort,
+    interacting,
+    itemsQuery.dataUpdatedAt,
+    stocks.length,
+  ]);
+
+  const displayedStocks = useMemo(() => {
+    if (!frozenValid || frozenOrder == null) return sortStocks(stocks, sortPref);
+    const byId = new Map(stocks.map((s) => [s.id, s]));
+    return frozenOrder.ids
+      .map((id) => byId.get(id))
+      .filter((s): s is StockRow => s != null);
+    // sortPref 以 prefKey 代表，避免物件身分變化觸發重算。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [stocks, frozenOrder, frozenValid, prefKey]);
+
+  return (
+    <div className="min-h-screen bg-[var(--bg)] text-[var(--text)]">
+      <SafeAreaTopScrim backgroundColor="var(--bg)" />
+      <main className="mx-auto max-w-5xl px-4 pb-10">
+        <PullToRefresh onRefresh={handlePullRefresh} refreshing={pullRefreshing}>
+        <TabBar
+          tabs={visibleTabs}
+          activeTabId={activeTab?.id ?? null}
+          onSelectTab={onSelectTab}
+          onCreate={() => setCreateOpen(true)}
+          onManage={() => setManageOpen(true)}
+        />
+
+        {isNews ? (
+          <NewsPage />
+        ) : (
+          <>
+            {newsTab && !newsTab.hidden && !tickerDismissed && (
+              <NewsTicker
+                onOpenNews={() => onSelectTab(newsTab.id)}
+                onDismiss={() => setTickerDismissed(true)}
+              />
+            )}
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-3">
+          {isHoldings ? (
+            <label className="flex min-h-9 cursor-pointer items-center gap-2">
+              <Switch checked={showPnl} ariaLabel="顯示損益" onClick={() => onTogglePnl(!showPnl)} />
+              <span className="text-sm">顯示損益</span>
+            </label>
+          ) : (
+            <span className="min-w-0 truncate text-sm text-[var(--dim)]">{activeTab?.name ?? ""}</span>
+          )}
+          <div className="flex shrink-0 items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setOpenCardId(null);
+                setSortOpen(true);
+              }}
+              disabled={activeTab == null}
+              aria-label={`排序方式，目前${sortButtonLabel(sortPref)}`}
+              className={`flex min-h-9 items-center gap-1 rounded-lg border px-3 text-sm disabled:opacity-50 ${
+                isManualSort
+                  ? "border-[var(--border)]"
+                  : "border-[var(--accent)] font-medium text-[var(--accent)]"
+              }`}
+            >
+              <span aria-hidden="true">⇅</span>
+              {sortButtonLabel(sortPref)}
+            </button>
+          </div>
+        </div>
+
+        <RefreshStatusLine
+          status={itemsQuery.data?.status}
+          mutation={refresh}
+          locale="zh-TW"
+          text={{
+            refreshing: "更新報價中…",
+            updated: "已更新",
+            lastUpdated: "上次更新",
+            failed: "更新失敗，顯示上次的報價",
+            slow: "更新較慢，仍在進行…",
+          }}
+          className="mt-1 text-sm text-[var(--dim)]"
+        />
+
+        {isHoldings && showPnl && totals && (
+          <section
+            aria-label="總損益彙總"
+            className="mt-3 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4"
+          >
+            <div className="flex flex-wrap items-baseline gap-x-6 gap-y-2">
+              <div>
+                <div className="text-xs text-[var(--dim)]">總損益</div>
+                <div className={`font-mono text-2xl font-bold ${trendClass(totals.pnl)}`}>
+                  {fmtSignedInt(totals.pnl)}
+                  <span className="ml-2 text-base font-medium">({fmtPct(totals.pnlPct)})</span>
+                </div>
+              </div>
+              <div>
+                <div className="text-xs text-[var(--dim)]">總市值</div>
+                <div className="font-mono text-lg">{fmtInt(totals.marketValue)}</div>
+              </div>
+              <div>
+                <div className="text-xs text-[var(--dim)]">總成本</div>
+                <div className="font-mono text-lg">{fmtInt(totals.cost)}</div>
+              </div>
+              <div className="text-xs text-[var(--dim)]">{totals.count} 支有持股資料 · 不計手續費與交易稅</div>
+            </div>
+          </section>
+        )}
+
+        {activeTab && <AddStockBar tab={activeTab} />}
+
+        {(tabsPending || itemsQuery.isPending) && (
+          <p className="py-10 text-center text-[var(--dim)]">載入報價中…</p>
+        )}
+        {(tabsError != null || itemsQuery.error) && (
+          <p role="alert" className="py-10 text-center text-[var(--up)]">
+            載入失敗，請下拉刷新重試。
+          </p>
+        )}
+        {activeTab && itemsQuery.data && stocks.length === 0 && (
+          <p className="py-10 text-center text-[var(--dim)]">
+            {isHoldings
+              ? "清單是空的。用上方欄位輸入台股代號加入第一支股票。"
+              : "這個分頁還沒有股票。輸入台股代號（如 2330、0050）或美股 ticker（如 NVDA、AAPL）加入。"}
+          </p>
+        )}
+
+        {reorderError && (
+          <p role="alert" className="mt-3 text-sm text-[var(--up)]">
+            {reorderError}
+          </p>
+        )}
+        {sortHint && (
+          <p
+            role="status"
+            className="mt-3 rounded-lg bg-[var(--surface)] px-3 py-2 text-center text-sm text-[var(--dim)] ring-1 ring-[var(--border)]"
+          >
+            {sortHint}
+          </p>
+        )}
+        <ul ref={listRef} className="mt-3 space-y-2">
+          {displayedStocks.map((stock, index) => {
+            const isDragSource = dragRender?.id === stock.id;
+            let shiftY = 0;
+            if (dragRender && !isDragSource) {
+              if (index > dragRender.startIndex && index <= dragRender.targetIndex)
+                shiftY = -dragRender.shift;
+              else if (index < dragRender.startIndex && index >= dragRender.targetIndex)
+                shiftY = dragRender.shift;
+            }
+            return (
+              <StockCard
+                key={stock.id}
+                stock={stock}
+                isHoldings={isHoldings}
+                showPnl={isHoldings && showPnl}
+                isOpen={openCardId === stock.id}
+                onOpen={() => setOpenCardId(stock.id)}
+                onClose={() =>
+                  setOpenCardId((current) => (current === stock.id ? null : current))
+                }
+                onCloseOthers={() =>
+                  setOpenCardId((current) =>
+                    current != null && current !== stock.id ? null : current,
+                  )
+                }
+                onSelect={(itemId) =>
+                  onSelectItem(
+                    itemId,
+                    displayedStocks.map((s) => ({ id: s.id, name: s.name, code: s.code })),
+                  )
+                }
+                isDragSource={isDragSource}
+                sortDragActive={dragRender != null}
+                dragDy={isDragSource ? (dragRender?.dy ?? 0) : 0}
+                shiftY={shiftY}
+                onDragStart={startDrag}
+                onDragMove={updateDrag}
+                onDragEnd={endDrag}
+                onKeyboardMove={keyboardMove}
+                manualSort={isManualSort}
+                onLongPressBlocked={showSortHint}
+                onInteractStart={() => setInteractingId(stock.id)}
+                onInteractEnd={() =>
+                  setInteractingId((current) => (current === stock.id ? null : current))
+                }
+              />
+            );
+          })}
+        </ul>
+          </>
+        )}
+        </PullToRefresh>
+      </main>
+
+      {sortOpen && activeTab && (
+        <SortModal
+          options={sortOptions}
+          pref={sortPref}
+          showPnl={isHoldings && showPnl}
+          onChange={setSortPref}
+          onClose={() => setSortOpen(false)}
+        />
+      )}
+      {createOpen && (
+        <CreateTabModal onClose={() => setCreateOpen(false)} onCreated={onSelectTab} />
+      )}
+      {manageOpen && (
+        <ManageTabsModal
+          tabs={tabs}
+          activeTabId={activeTab?.id ?? null}
+          onSelectTab={onSelectTab}
+          onClose={() => setManageOpen(false)}
+          onDeleted={(tabId) => {
+            if (activeTab?.id === tabId) {
+              const fallback = tabs.find((t) => !t.hidden && t.id !== tabId);
+              if (fallback) onSelectTab(fallback.id);
+            }
+          }}
+        />
+      )}
+    </div>
+  );
+}
+
+function TabBar({
+  tabs,
+  activeTabId,
+  onSelectTab,
+  onCreate,
+  onManage,
+}: {
+  tabs: TabInfo[];
+  activeTabId: number | null;
+  onSelectTab: (tabId: number) => void;
+  onCreate: () => void;
+  onManage: () => void;
+}) {
+  const activeRef = useRef<HTMLButtonElement | null>(null);
+  useEffect(() => {
+    activeRef.current?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [activeTabId]);
+
+  // 長按任一可見分頁（含庫存清單、新聞等固定分頁）約 500ms 進入分頁編輯，取代原本佔空間的
+  // 「編輯分頁」按鈕。短按照常切換；按住後移動超過門檻（橫滑捲動分頁列）
+  // 取消長按；長按觸發後放開產生的 click 要吞掉，不能順便切換分頁。
+  const longPressTimer = useRef<number | null>(null);
+  const pressStart = useRef<{ x: number; y: number; pointerId: number } | null>(null);
+  const suppressNextClick = useRef(false);
+
+  const cancelLongPress = () => {
+    if (longPressTimer.current != null) {
+      window.clearTimeout(longPressTimer.current);
+      longPressTimer.current = null;
+    }
+    pressStart.current = null;
+  };
+  useEffect(() => cancelLongPress, []);
+
+  const handlePointerDown = (e: ReactPointerEvent<HTMLButtonElement>) => {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    cancelLongPress();
+    suppressNextClick.current = false;
+    pressStart.current = { x: e.clientX, y: e.clientY, pointerId: e.pointerId };
+    longPressTimer.current = window.setTimeout(() => {
+      longPressTimer.current = null;
+      suppressNextClick.current = true;
+      try {
+        navigator.vibrate?.(10);
+      } catch {
+        // 不支援震動的裝置直接略過。
+      }
+      onManage();
+    }, 500);
+  };
+  const handlePointerMove = (e: ReactPointerEvent<HTMLButtonElement>) => {
+    const start = pressStart.current;
+    if (!start || e.pointerId !== start.pointerId) return;
+    if (Math.hypot(e.clientX - start.x, e.clientY - start.y) > 10) cancelLongPress();
+  };
+  const handleTabClick = (tabId: number) => {
+    if (suppressNextClick.current) {
+      suppressNextClick.current = false;
+      return;
+    }
+    onSelectTab(tabId);
+  };
+
+  return (
+    <div className="flex items-center gap-2 pt-4">
+      <div
+        role="tablist"
+        aria-label="股票分頁"
+        className="flex min-w-0 flex-1 gap-1 overflow-x-auto pb-1 [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+      >
+        {tabs.map((tab) => {
+          const active = tab.id === activeTabId;
+          return (
+            <button
+              key={tab.id}
+              ref={active ? activeRef : undefined}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              aria-label={`分頁 ${tab.name}，長按編輯分頁`}
+              title="長按編輯分頁"
+              onClick={() => handleTabClick(tab.id)}
+              onPointerDown={handlePointerDown}
+              onPointerMove={handlePointerMove}
+              onPointerUp={cancelLongPress}
+              onPointerCancel={cancelLongPress}
+              onPointerLeave={cancelLongPress}
+              onContextMenu={(e) => e.preventDefault()}
+              onKeyDown={(e) => {
+                if (e.key === "F2") {
+                  e.preventDefault();
+                  onManage();
+                }
+              }}
+              className={`min-h-9 shrink-0 touch-pan-x select-none whitespace-nowrap rounded-full px-4 py-1.5 text-sm font-medium [-webkit-touch-callout:none] ${
+                active
+                  ? "bg-[var(--accent)] text-[var(--on-accent)]"
+                  : "border border-[var(--border)] bg-[var(--surface)] text-[var(--dim)]"
+              }`}
+            >
+              {tab.name}
+            </button>
+          );
+        })}
+      </div>
+      <button
+        type="button"
+        aria-label="新增分頁"
+        onClick={onCreate}
+        className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-[var(--border)] bg-[var(--surface)] text-lg text-[var(--dim)]"
+      >
+        ＋
+      </button>
+    </div>
+  );
+}
+
+function AddStockBar({ tab }: { tab: TabInfo }) {
+  const queryClient = useQueryClient();
+  const [code, setCode] = useState("");
+  const [notice, setNotice] = useState("");
+  const [noticeIsError, setNoticeIsError] = useState(false);
+  const [imageOpen, setImageOpen] = useState(false);
+  const isHoldings = tab.kind === "holdings";
+
+  const add = useMutation({
+    mutationFn: async (value: string) => await api.addStock({ tabId: tab.id, code: value }),
+    onSuccess: (result) => {
+      setCode("");
+      setNoticeIsError(false);
+      setNotice(
+        result.alreadyExists
+          ? `${result.code} ${result.name} 已在「${tab.name}」裡`
+          : `已加入 ${result.code} ${result.name}`,
+      );
+      queryClient.invalidateQueries({ queryKey: ["tab-items", tab.id] });
+      queryClient.invalidateQueries({ queryKey: ["tabs"] });
+    },
+    onError: (e) => {
+      setNoticeIsError(true);
+      setNotice(e instanceof Error ? e.message : "加入失敗，請再試一次");
+    },
+  });
+
+  return (
+    <section aria-label="加入股票" className="mt-4">
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          const value = code.trim();
+          if (!value) {
+            setNoticeIsError(true);
+            setNotice(isHoldings ? "請先輸入台股代號" : "請先輸入台股代號或美股 ticker");
+            return;
+          }
+          add.mutate(value);
+        }}
+        className="flex gap-2"
+      >
+        <input
+          id="add-code"
+          {...FIELDS.addStock.code}
+          aria-label="股票代號"
+          className="min-w-0 flex-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2 font-mono text-base outline-none focus:border-[var(--accent)]"
+          placeholder={isHoldings ? "輸入台股代號，例如 2330" : "台股代號或美股 ticker，例如 2330 / NVDA"}
+          autoComplete="off"
+          autoCapitalize="characters"
+          value={code}
+          onChange={(e) => setCode(e.target.value)}
+        />
+        <button
+          type="submit"
+          disabled={add.isPending}
+          className="rounded-lg bg-[var(--accent)] px-4 py-2 font-medium text-[var(--on-accent)] disabled:opacity-50"
+        >
+          {add.isPending ? "查詢中…" : "加入"}
+        </button>
+        {isHoldings && (
+          <button
+            type="button"
+            onClick={() => setImageOpen(true)}
+            className="rounded-lg border border-[var(--border)] px-3 py-2 text-sm"
+          >
+            圖片加入
+          </button>
+        )}
+      </form>
+      {notice && (
+        <p role="status" className={`mt-2 text-sm ${noticeIsError ? "text-[var(--up)]" : "text-[var(--dim)]"}`}>
+          {notice}
+        </p>
+      )}
+      {imageOpen && <AddByImageModal onClose={() => setImageOpen(false)} />}
+    </section>
+  );
+}
+
+const ACTION_WIDTH = 72;
+
+function StockCard({
+  stock,
+  isHoldings,
+  showPnl,
+  isOpen,
+  onOpen,
+  onClose,
+  onCloseOthers,
+  onSelect,
+  isDragSource,
+  sortDragActive,
+  dragDy,
+  shiftY,
+  onDragStart,
+  onDragMove,
+  onDragEnd,
+  onKeyboardMove,
+  manualSort,
+  onLongPressBlocked,
+  onInteractStart,
+  onInteractEnd,
+}: {
+  stock: StockRow;
+  isHoldings: boolean;
+  showPnl: boolean;
+  isOpen: boolean;
+  onOpen: () => void;
+  onClose: () => void;
+  onCloseOthers: () => void;
+  onSelect: (itemId: number) => void;
+  isDragSource: boolean;
+  sortDragActive: boolean;
+  dragDy: number;
+  shiftY: number;
+  onDragStart: (id: number, clientY: number) => void;
+  onDragMove: (clientY: number) => void;
+  onDragEnd: (commit: boolean) => void;
+  onKeyboardMove: (id: number, delta: number) => void;
+  manualSort: boolean;
+  onLongPressBlocked: () => void;
+  onInteractStart: () => void;
+  onInteractEnd: () => void;
+}) {
+  const [editing, setEditing] = useState(false);
+  const [removing, setRemoving] = useState(false);
+  const quote = stock.quote;
+  const pnl = showPnl ? computePnl(stock.shares, stock.costPrice, quote?.price) : null;
+
+  // 左滑露出右側操作按鈕（庫存：編輯＋移除；其他分頁：移除），取代原本
+  // 卡片下方常駐的編輯列。touch-pan-y 讓垂直捲動交給瀏覽器，水平拖曳
+  // 才由這裡接手；滑鼠拖曳走同一套 pointer 事件。
+  const actionsWidth = isHoldings ? ACTION_WIDTH * 2 : ACTION_WIDTH;
+  const [offset, setOffset] = useState(0);
+  const [dragging, setDragging] = useState(false);
+  // 按鈕在關閉動畫結束前保持可見，不然卡片滑回時右側會先變空白。
+  const [showActions, setShowActions] = useState(false);
+  const dragRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    lastY: number;
+    initialOffset: number;
+    direction: "pending" | "horizontal" | "vertical";
+  } | null>(null);
+  const suppressClickRef = useRef(false);
+  // 長按約 450ms 進入拖曳排序；移動超過 10px（捲動或左滑）就取消長按。
+  // 已左滑開啟時先關閉按鈕、稍等動畫再開始拖曳。
+  const longPressTimer = useRef<number | null>(null);
+  const sortDragActiveRef = useRef(false);
+  const cancelLongPress = () => {
+    if (longPressTimer.current != null) {
+      window.clearTimeout(longPressTimer.current);
+      longPressTimer.current = null;
+    }
+  };
+  useEffect(() => cancelLongPress, []);
+
+  // 別張卡滑開、點外面、切分頁時父層會把 isOpen 關掉，這裡跟著彈回。
+  useEffect(() => {
+    if (!dragging) setOffset(isOpen ? actionsWidth : 0);
+  }, [isOpen, actionsWidth, dragging]);
+
+  const handlePointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    onInteractStart();
+    suppressClickRef.current = false;
+    sortDragActiveRef.current = false;
+    if (!isOpen) onCloseOthers();
+    dragRef.current = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      lastY: e.clientY,
+      initialOffset: offset,
+      direction: "pending",
+    };
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // 不支援 capture 時拖曳仍可在卡片範圍內運作。
+    }
+    cancelLongPress();
+    const beginSortDrag = () => {
+      longPressTimer.current = null;
+      const press = dragRef.current;
+      if (!press || press.direction !== "pending") return;
+      if (!manualSort) {
+        // 非手動排序模式長按不拖曳，給輕提示；click 一樣吞掉不進個股頁。
+        suppressClickRef.current = true;
+        try {
+          navigator.vibrate?.(10);
+        } catch {
+          // 不支援震動的裝置直接略過。
+        }
+        onLongPressBlocked();
+        return;
+      }
+      sortDragActiveRef.current = true;
+      suppressClickRef.current = true;
+      try {
+        navigator.vibrate?.(10);
+      } catch {
+        // 不支援震動的裝置直接略過。
+      }
+      onDragStart(stock.id, press.lastY);
+    };
+    longPressTimer.current = window.setTimeout(() => {
+      if (isOpen) {
+        // 先關閉左滑按鈕，等滑回動畫結束再進入拖曳。
+        setOffset(0);
+        onClose();
+        longPressTimer.current = window.setTimeout(beginSortDrag, 200);
+      } else {
+        beginSortDrag();
+      }
+    }, 450);
+  };
+
+  const handlePointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current;
+    if (!drag || e.pointerId !== drag.pointerId) return;
+    drag.lastY = e.clientY;
+    if (sortDragActiveRef.current) {
+      onDragMove(e.clientY);
+      return;
+    }
+    const dx = e.clientX - drag.startX;
+    const dy = e.clientY - drag.startY;
+    if (Math.hypot(dx, dy) > 10) cancelLongPress();
+    if (drag.direction === "pending") {
+      if (Math.abs(dy) > 10 && Math.abs(dy) > Math.abs(dx)) {
+        drag.direction = "vertical";
+        return;
+      }
+      if (Math.abs(dx) > 8 && Math.abs(dx) >= Math.abs(dy)) {
+        drag.direction = "horizontal";
+        setDragging(true);
+      } else {
+        return;
+      }
+    }
+    if (drag.direction !== "horizontal") return;
+    const next = Math.min(actionsWidth, Math.max(0, drag.initialOffset - dx));
+    if (next > 0) setShowActions(true);
+    setOffset(next);
+  };
+
+  const finishDrag = (e: ReactPointerEvent<HTMLDivElement>, cancelled: boolean) => {
+    const drag = dragRef.current;
+    if (!drag || e.pointerId !== drag.pointerId) return;
+    dragRef.current = null;
+    onInteractEnd();
+    cancelLongPress();
+    if (sortDragActiveRef.current) {
+      // 放開儲存新順序；pointercancel 取消拖曳、回復原順序不儲存。
+      // 之後的 click 一律吞掉，不能順便進個股頁。
+      sortDragActiveRef.current = false;
+      suppressClickRef.current = true;
+      onDragEnd(!cancelled);
+      return;
+    }
+    if (drag.direction !== "horizontal") return;
+    setDragging(false);
+    if (cancelled) {
+      setOffset(isOpen ? actionsWidth : 0);
+      return;
+    }
+    // 拖曳放開後瀏覽器還會補一個 click，要吞掉，不能順便進個股頁或關閉。
+    if (Math.abs(e.clientX - drag.startX) > 10) suppressClickRef.current = true;
+    if (offset > Math.min(56, actionsWidth / 2)) {
+      setOffset(actionsWidth);
+      onOpen();
+    } else {
+      setOffset(0);
+      onClose();
+    }
+  };
+
+  const handleClick = () => {
+    if (suppressClickRef.current) {
+      suppressClickRef.current = false;
+      return;
+    }
+    // 已滑開時點卡片只關閉；未滑開才進個股頁。
+    if (isOpen || offset > 0) {
+      setOffset(0);
+      onClose();
+      return;
+    }
+    onSelect(stock.id);
+  };
+
+  return (
+    <>
+    <li
+      data-stock-card
+      style={{
+        transform: isDragSource
+          ? `translateY(${dragDy}px) scale(1.02)`
+          : shiftY !== 0
+            ? `translateY(${shiftY}px)`
+            : undefined,
+        zIndex: isDragSource ? 20 : undefined,
+      }}
+      className={`relative overflow-hidden rounded-xl border bg-[var(--surface)] ${
+        isDragSource
+          ? "border-[var(--accent)] shadow-2xl ring-2 ring-[var(--accent)]"
+          : sortDragActive
+            ? "border-[var(--border)] transition-transform duration-200 ease-out"
+            : "border-[var(--border)]"
+      }`}
+    >
+      <div
+        role="button"
+        tabIndex={0}
+        aria-label={`${stock.name} ${stock.code} 詳細資料，左滑顯示${isHoldings ? "編輯與移除" : "移除"}，${manualSort ? "長按拖曳排序" : "長按提示切回手動排序"}`}
+        aria-expanded={isOpen}
+        title={manualSort ? "左滑顯示操作按鈕，長按拖曳排序" : "左滑顯示操作按鈕"}
+        onClick={handleClick}
+        onContextMenu={(e) => e.preventDefault()}
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={(e) => finishDrag(e, false)}
+        onPointerCancel={(e) => finishDrag(e, true)}
+        onTransitionEnd={() => {
+          if (offset === 0) setShowActions(false);
+        }}
+        onKeyDown={(e) => {
+          if (e.altKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
+            e.preventDefault();
+            onKeyboardMove(stock.id, e.key === "ArrowUp" ? -1 : 1);
+          } else if (e.key === "ArrowLeft") {
+            e.preventDefault();
+            setShowActions(true);
+            setOffset(actionsWidth);
+            onOpen();
+          } else if (e.key === "ArrowRight" || e.key === "Escape") {
+            e.preventDefault();
+            setOffset(0);
+            onClose();
+          } else if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            handleClick();
+          }
+        }}
+        style={{ transform: `translateX(${-offset}px)` }}
+        className={`relative z-10 flex touch-pan-y select-none items-center gap-3 bg-[var(--surface)] px-4 py-3 [-webkit-touch-callout:none] ${isDragSource ? "cursor-grabbing" : "cursor-pointer"} ${
+          dragging ? "" : "transition-transform duration-200 ease-out"
+        }`}
+      >
+        <div className="min-w-0 flex-1">
+          <div className="flex items-baseline gap-2">
+            <span className="text-base font-semibold leading-snug">{stock.name}</span>
+            <span className="shrink-0 font-mono text-sm text-[var(--dim)]">{stock.code}</span>
+          </div>
+          <div className="mt-0.5 text-xs text-[var(--dim)]">
+            {quote ? (
+              <>
+                {fmtQuoteTime(quote.quoteTime)}
+                {quote.fromCache && <span className="text-[var(--warn)]"> · 快取</span>}
+              </>
+            ) : (
+              "尚無報價"
+            )}
+          </div>
+          {pnl && (
+            <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-0.5 font-mono text-xs text-[var(--dim)]">
+              <span>
+                持股 <span className="text-[var(--text)]">{fmtInt(stock.shares)}</span>
+              </span>
+              <span>
+                成本 <span className="text-[var(--text)]">{fmtPrice(stock.costPrice)}</span>
+              </span>
+              <span>
+                市值 <span className="text-[var(--text)]">{fmtInt(pnl.marketValue)}</span>
+              </span>
+              <span className={trendClass(pnl.pnl)}>
+                {fmtSignedInt(pnl.pnl)}（{fmtPct(pnl.pnlPct)}）
+              </span>
+            </div>
+          )}
+        </div>
+        {quote ? (
+          <>
+            <div className="hidden shrink-0 sm:block">
+              <Sparkline values={quote.spark} change={quote.change} />
+            </div>
+            <div className="shrink-0 sm:hidden">
+              <Sparkline values={quote.spark} change={quote.change} width={64} height={28} />
+            </div>
+            <div className="w-[120px] shrink-0 text-right sm:w-[128px]">
+              <div className={`whitespace-nowrap font-mono text-xl font-bold leading-tight ${trendClass(quote.change)}`}>
+                {fmtPrice(quote.price)}
+                <span className="ml-1 align-middle text-[10px] font-normal text-[var(--dim)]">
+                  {unitLabel(stock.currency, stock.instrumentType)}
+                </span>
+              </div>
+              <div className={`font-mono text-xs ${trendClass(quote.change)}`}>
+                {fmtSigned(quote.change)} {fmtPct(quote.changePct)}
+              </div>
+            </div>
+          </>
+        ) : (
+          <div className="font-mono text-[var(--dim)]">—</div>
+        )}
+      </div>
+      {/* 操作按鈕藏在卡片底層右側，左滑才露出；DOM 放在卡片內容之後，
+          鍵盤 Tab 順序是先卡片、再按鈕。未滑開時不可聚焦、不可見。 */}
+      <div
+        aria-hidden={!isOpen}
+        className="absolute inset-y-0 right-0 flex"
+        style={{ visibility: showActions ? "visible" : "hidden" }}
+      >
+        {isHoldings && (
+          <button
+            type="button"
+            tabIndex={isOpen ? 0 : -1}
+            aria-label={`編輯 ${stock.name} 持股`}
+            onClick={() => {
+              setOffset(0);
+              onClose();
+              setEditing(true);
+            }}
+            style={{ width: ACTION_WIDTH }}
+            className="flex items-center justify-center bg-[#2f6fed] text-sm font-medium text-white"
+          >
+            編輯
+          </button>
+        )}
+        <button
+          type="button"
+          tabIndex={isOpen ? 0 : -1}
+          aria-label={`移除 ${stock.name}`}
+          onClick={() => {
+            setOffset(0);
+            onClose();
+            setRemoving(true);
+          }}
+          style={{ width: ACTION_WIDTH }}
+          className="flex items-center justify-center bg-[var(--up)] text-sm font-medium text-white"
+        >
+          移除
+        </button>
+      </div>
+    </li>
+    {/* 彈窗放在 li 外，避免被卡片的 overflow-hidden 裁切判定影響。 */}
+    {editing && <EditHoldingModal stock={stock} onClose={() => setEditing(false)} />}
+    {removing && <RemoveStockModal stock={stock} onClose={() => setRemoving(false)} />}
+    </>
+  );
+}

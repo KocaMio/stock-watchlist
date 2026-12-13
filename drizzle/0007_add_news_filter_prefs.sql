@@ -1,0 +1,5 @@
+CREATE TABLE news_filter_prefs (
+  key TEXT PRIMARY KEY,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  hidden INTEGER NOT NULL DEFAULT 0
+);

@@ -1,0 +1,109 @@
+/* Web-font slot: uncomment the line below and put your font there. A web-font
+   @import must come before the Tailwind import — an @import placed after any
+   other rule is a build error, and it is reported against a line number in the
+   expanded Tailwind output, far past the end of this file, so the message
+   cannot point you at the mistake. */
+/* @import url('https://fonts.googleapis.com/css2?family=Your+Font:wght@400..700&display=swap'); */
+@import "tailwindcss";
+@import "tailwindcss-safe-area";
+
+@theme {
+  --text-xs: 12px;
+  --text-xs--line-height: 16px;
+  --text-sm: 14px;
+  --text-sm--line-height: 20px;
+  --text-base: 16px;
+  --text-base--line-height: 24px;
+  --text-lg: 18px;
+  --text-lg--line-height: 28px;
+  --text-xl: 20px;
+  --text-xl--line-height: 28px;
+  --text-2xl: 24px;
+  --text-2xl--line-height: 32px;
+  --text-3xl: 30px;
+  --text-3xl--line-height: 36px;
+  --text-4xl: 36px;
+  --text-4xl--line-height: 40px;
+  --text-5xl: 48px;
+  --text-5xl--line-height: 52px;
+}
+
+:root {
+  color-scheme: light dark;
+  --bg: #eef0f2;
+  --surface: #ffffff;
+  --text: #14181c;
+  --dim: #5d6871;
+  --border: #d7dde2;
+  --accent: #0b6e63;
+  --on-accent: #ffffff;
+  --up: #d92b3a;
+  --down: #07856a;
+  --warn: #b97d0a;
+  --radius: 12px;
+  --space-surface: var(--surface);
+  --space-surface-alt: var(--surface);
+  --space-muted: var(--dim);
+  --space-border: var(--border);
+  --space-accent: var(--accent);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0b0e11;
+    --surface: #151a1f;
+    --text: #e8ecef;
+    --dim: #8a94a0;
+    --border: #262d34;
+    --accent: #12a594;
+    --on-accent: #04241f;
+    --up: #f23645;
+    --down: #089981;
+    --warn: #f5a623;
+  }
+}
+
+/* Widget: the host picks light/dark itself, which may differ from the
+   device setting, so mirror both palettes under the host's scheme. */
+html[data-hatch-view="widget"][data-hatch-color-scheme="light"] {
+  --bg: transparent;
+  --surface: #ffffff;
+  --text: #14181c;
+  --dim: #5d6871;
+  --border: #d7dde2;
+  --accent: #0b6e63;
+  --on-accent: #ffffff;
+  --up: #d92b3a;
+  --down: #07856a;
+  --warn: #b97d0a;
+}
+
+html[data-hatch-view="widget"][data-hatch-color-scheme="dark"] {
+  --bg: transparent;
+  --surface: #151a1f;
+  --text: #e8ecef;
+  --dim: #8a94a0;
+  --border: #262d34;
+  --accent: #12a594;
+  --on-accent: #04241f;
+  --up: #f23645;
+  --down: #089981;
+  --warn: #f5a623;
+}
+
+/* 下拉刷新由 PullToRefresh 處理，擋下瀏覽器原生 overscroll/下拉重載。 */
+html, body {
+  overscroll-behavior-y: contain;
+}
+
+/* Phone tap targets: at least 32px tall. */
+@layer base {
+  button, [role="button"], select, summary, input:not([type="checkbox"], [type="radio"]) {
+    min-height: 2rem;
+  }
+}
+
+/* Widget space is tight; its toggle pill sets its own height. */
+html[data-hatch-view="widget"] button {
+  min-height: 0;
+}

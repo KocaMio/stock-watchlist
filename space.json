@@ -1,0 +1,20 @@
+{
+  "description": "A Taiwan stock watchlist app for tracking holdings, prices, profit and loss, candlestick charts and institutional investor data.",
+  "entry": "client/dist/index.html",
+  "name": "股票看盤",
+  "platformVersion": 33,
+  "runtime": "typescript",
+  "slug": "gu-piao-kan-pan",
+  "targets": [
+    "mobile",
+    "desktop",
+    "widget"
+  ],
+  "widgets": [
+    {
+      "id": "default",
+      "name": "股票組合",
+      "refreshMinutes": 15
+    }
+  ]
+}

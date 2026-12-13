@@ -1,0 +1,9 @@
+[install]
+linker = "hoisted"
+auto = "disable"
+saveTextLockfile = true
+
+# Use a project-local Bun install cache.
+[install.cache]
+dir = ".bun-cache"
+disable = false
