@@ -22,13 +22,19 @@ type ChipsDay,
 // IntradaySparkline（清單列上的當日分時小線圖）
 // x 以全時段為尺（開盤在最左、收盤在最右），線隨時間往右延伸；
 // 虛線是昨收基準。開盤日未開盤顯示空線＋「未開盤」，不畫上次
-// 收盤日的線；非開盤日顯示最近交易日並標日期。
+// 收盤日的線（美股台北下午、今晚才開盤即屬此）；收盤後/週末
+// 顯示最近交易日並標日期。判定在 server 以各市場時區現算。
 // ---------------------------------------------------------------------------
 
 export interface IntradayData {
   state: "today" | "preopen" | "last" | "none";
   date: string | null;
   points: [number, number][]; // [時段進度 0..1, 價格]
+  // 台指期盤別（日盤/夜盤）與起訖分鐘數（夜盤 endMin>1440 跨午夜）；
+  // 股票/指數為 null。
+  sessionLabel?: string | null;
+  startMin?: number | null;
+  endMin?: number | null;
 }
 
 export function IntradaySparkline({
@@ -68,8 +74,13 @@ export function IntradaySparkline({
   const line = model?.coords.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(" ") ?? "";
   const first = model?.coords[0];
   const last = model?.coords[model.coords.length - 1];
-  const dateLabel =
-    intraday.state === "last" && intraday.date
+  // 台指期標盤別：盤中標「夜盤/日盤」，最近一盤標「12/14 夜盤」；
+  // 股票收盤後標日期。
+  const dateLabel = intraday.sessionLabel
+    ? intraday.state === "last" && intraday.date
+      ? `${intraday.date.slice(5).replace("-", "/")} ${intraday.sessionLabel}`
+      : intraday.sessionLabel
+    : intraday.state === "last" && intraday.date
       ? intraday.date.slice(5).replace("-", "/")
       : null;
 
@@ -138,19 +149,26 @@ export function IntradaySparkline({
  * x 以全時段為尺（台股 09:00–13:30、美股 09:30–16:00），虛線
  * 是昨收基準，線色依漲跌紅/綠，右側價格刻度、底部時間軸；
  * 點按/拖拉顯示該時點的時間、價格與漲跌%。未開盤顯示空狀態，
- * 不畫上次收盤日的線；非開盤日顯示最近交易日並標日期。
+ * 不畫上次收盤日的線；收盤後/週末顯示最近交易日並標日期。
  */
 export function IntradayChart({
   intraday,
   prevClose,
   change,
   market,
+  baselineLabel = "昨收",
+  integerPrice = false,
 }: {
   intraday: IntradayData;
   prevClose: number | null;
   change: number | null;
-  /** 台股時段 09:00–13:30／美股 09:30–16:00（市場當地時間）。 */
-  market: "tw" | "us";
+  /** 台股時段 09:00–13:30／美股 09:30–16:00（市場當地時間）／
+   * 台指期依盤別起訖（日盤 08:45–13:45、夜盤 15:00–次日 05:00）。 */
+  market: "tw" | "us" | "futures";
+  /** 基準線標示：股票昨收、台指期參考價。 */
+  baselineLabel?: string;
+  /** 台指期整數點位顯示。 */
+  integerPrice?: boolean;
 }) {
   const [hover, setHover] = useState<number | null>(null);
   const wrapRef = useRef<HTMLDivElement | null>(null);
@@ -166,12 +184,28 @@ export function IntradayChart({
   const padB = 30;
   const plotW = W - padL - padR;
   const plotH = H - padT - padB;
-  const session =
-    market === "tw"
+  const session = (() => {
+    if (market === "futures") {
+      // 盤別起訖由 server 給（夜盤 closeMin 超過 1440 跨午夜）；
+      // 刻度每 2 小時一格，起訖必標。
+      const openMin = intraday.startMin ?? 15 * 60;
+      const closeMin = intraday.endMin ?? 24 * 60 + 5 * 60;
+      const ticks: number[] = [openMin];
+      const firstHour = Math.ceil((openMin + 1) / 120) * 120;
+      for (let m = firstHour; m < closeMin; m += 120) ticks.push(m);
+      ticks.push(closeMin);
+      return { openMin, closeMin, ticks };
+    }
+    return market === "tw"
       ? { openMin: 9 * 60, closeMin: 13 * 60 + 30, ticks: [9 * 60, 10 * 60, 11 * 60, 12 * 60, 13 * 60, 13 * 60 + 30] }
       : { openMin: 9 * 60 + 30, closeMin: 16 * 60, ticks: [9 * 60 + 30, 11 * 60, 12 * 60 + 30, 14 * 60, 15 * 60 + 30, 16 * 60] };
-  const timeLabel = (minutes: number) =>
-    `${String(Math.floor(minutes / 60)).padStart(2, "0")}:${String(minutes % 60).padStart(2, "0")}`;
+  })();
+  const timeLabel = (minutes: number) => {
+    const m = ((minutes % 1440) + 1440) % 1440;
+    return `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
+  };
+  const fmtP = (n: number | null | undefined) =>
+    integerPrice ? fmtInt(n) : fmtPrice(n);
 
   const model = useMemo(() => {
     const points = intraday.points;
@@ -243,7 +277,7 @@ export function IntradayChart({
         role="img"
         aria-label={
           points.length > 0
-            ? `今日分時走勢，${points.length} 個時點，最新 ${lastPoint ? fmtPrice(lastPoint[1]) : "—"}，昨收 ${fmtPrice(prevClose)}`
+            ? `今日分時走勢，${points.length} 個時點，最新 ${lastPoint ? fmtP(lastPoint[1]) : "—"}，${baselineLabel} ${fmtP(prevClose)}`
             : `今日分時走勢，${emptyText}`
         }
       >
@@ -276,7 +310,7 @@ export function IntradayChart({
                   fill="var(--dim)"
                   fontFamily="ui-monospace, monospace"
                 >
-                  {fmtPrice(price)}
+                  {fmtP(price)}
                 </text>
               </g>
             );
@@ -329,7 +363,7 @@ export function IntradayChart({
               fontSize="13"
               fill="var(--dim)"
             >
-              昨收 {fmtPrice(prevClose)}
+              {baselineLabel} {fmtP(prevClose)}
             </text>
           </>
         )}
@@ -415,7 +449,7 @@ export function IntradayChart({
               )}
             </span>
             <span className="font-mono font-semibold text-[var(--text)]">
-              {fmtPrice(hoverPoint[1])}
+              {fmtP(hoverPoint[1])}
             </span>
             {prevClose != null && prevClose !== 0 && (
               <span
@@ -429,10 +463,12 @@ export function IntradayChart({
         ) : (
           <span>
             {intraday.state === "last" && intraday.date
-              ? `${intraday.date.slice(5).replace("-", "/")} 分時（非開盤日）`
+              ? `${intraday.date.slice(5).replace("-", "/")}${intraday.sessionLabel ? ` ${intraday.sessionLabel}` : ""} 分時 · ${intraday.sessionLabel ? "最近一盤" : "最近交易日"}`
               : intraday.state === "today"
-                ? "今日分時 · 點按圖表看各時點"
-                : "今日分時"}
+                ? `${intraday.sessionLabel ? `${intraday.sessionLabel}分時` : "今日分時"} · 點按圖表看各時點`
+                : intraday.state === "preopen"
+                  ? "未開盤 · 開盤後開始顯示"
+                  : "今日分時"}
           </span>
         )}
       </div>
@@ -475,12 +511,17 @@ export function CandleChart({
   bars,
   height = 300,
   volumeUnit = "股",
+  integerPrice = false,
 }: {
   bars: Bar[];
   height?: number;
-  /** 成交量單位：台股「張」、美股「股」、指數 null 不顯示。 */
-  volumeUnit?: "張" | "股" | null;
+  /** 成交量單位：台股「張」、美股「股」、台指期「口」、指數 null 不顯示。 */
+  volumeUnit?: "張" | "股" | "口" | null;
+  /** 台指期整數點位顯示。 */
+  integerPrice?: boolean;
 }) {
+  const fmtP = (n: number | null | undefined) =>
+    integerPrice ? fmtInt(n) : fmtPrice(n);
   const [selected, setSelected] = useState<number | null>(null);
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const trackRef = useRef<{
@@ -751,7 +792,7 @@ export function CandleChart({
       {selBar && selected != null && (
         <div
           role="status"
-          aria-label={`${selBar.date} 開 ${fmtPrice(selBar.open)} 高 ${fmtPrice(selBar.high)} 低 ${fmtPrice(selBar.low)} 收 ${fmtPrice(selBar.close)} 漲跌 ${fmtSigned(selChange)} ${fmtPct(selChangePct)}`}
+          aria-label={`${selBar.date} 開 ${fmtP(selBar.open)} 高 ${fmtP(selBar.high)} 低 ${fmtP(selBar.low)} 收 ${fmtP(selBar.close)} 漲跌 ${fmtSigned(selChange)} ${fmtPct(selChangePct)}`}
           className={`pointer-events-none absolute top-1.5 z-10 w-44 rounded-lg border border-[var(--border)] bg-[var(--surface)]/95 px-2 py-1.5 text-[11px] leading-tight shadow-lg ${
             infoOnRight ? "right-1.5" : "left-1.5"
           }`}
@@ -763,10 +804,10 @@ export function CandleChart({
             </span>
           </div>
           <dl className="mt-1 grid grid-cols-2 gap-x-2 font-mono">
-            <div className="flex justify-between"><dt className="text-[var(--dim)]">開</dt><dd>{fmtPrice(selBar.open)}</dd></div>
-            <div className="flex justify-between"><dt className="text-[var(--dim)]">高</dt><dd>{fmtPrice(selBar.high)}</dd></div>
-            <div className="flex justify-between"><dt className="text-[var(--dim)]">低</dt><dd>{fmtPrice(selBar.low)}</dd></div>
-            <div className="flex justify-between"><dt className="text-[var(--dim)]">收</dt><dd>{fmtPrice(selBar.close)}</dd></div>
+            <div className="flex justify-between"><dt className="text-[var(--dim)]">開</dt><dd>{fmtP(selBar.open)}</dd></div>
+            <div className="flex justify-between"><dt className="text-[var(--dim)]">高</dt><dd>{fmtP(selBar.high)}</dd></div>
+            <div className="flex justify-between"><dt className="text-[var(--dim)]">低</dt><dd>{fmtP(selBar.low)}</dd></div>
+            <div className="flex justify-between"><dt className="text-[var(--dim)]">收</dt><dd>{fmtP(selBar.close)}</dd></div>
             {volumeUnit != null && (
               <div className="col-span-2 flex justify-between">
                 <dt className="text-[var(--dim)]">量（{volumeUnit}）</dt>

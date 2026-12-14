@@ -19,8 +19,9 @@ fmtInt,
 fmtLots,
 fmtPct,
 fmtPrice,
+fmtQuoteChange,
+fmtQuotePrice,
 fmtQuoteTimeSec,
-fmtSigned,
 fmtSignedInt,
 fmtNum,
 quoteSourceLabel,
@@ -419,8 +420,14 @@ export function DetailPage({
               <span className="font-mono text-lg text-[var(--dim)]">
                 {stock?.code ?? current?.code ?? ""}
               </span>
-              {stock?.symbol && (
-                <span className="font-mono text-sm text-[var(--dim)]">{stock.symbol}</span>
+              {stock?.quote?.contractMonth ? (
+                <span className="font-mono text-sm text-[var(--dim)]">
+                  TX {stock.quote.contractMonth}
+                </span>
+              ) : (
+                stock?.symbol && (
+                  <span className="font-mono text-sm text-[var(--dim)]">{stock.symbol}</span>
+                )
               )}
               {stock?.industry.name && (
                 <span className="rounded-full border border-[var(--border)] px-2 py-0.5 text-xs text-[var(--dim)]">
@@ -467,10 +474,10 @@ export function DetailPage({
                 <>
                   <div className="mt-2 flex flex-wrap items-baseline gap-x-4">
                     <span className={`font-mono text-4xl font-bold ${trendClass(stock.quote.change)}`}>
-                      {fmtPrice(stock.quote.price)}
+                      {fmtQuotePrice(stock.quote.price, stock.instrumentType)}
                     </span>
                     <span className={`font-mono text-lg ${trendClass(stock.quote.change)}`}>
-                      {fmtSigned(stock.quote.change)}（{fmtPct(stock.quote.changePct)}）
+                      {fmtQuoteChange(stock.quote.change, stock.instrumentType)}（{fmtPct(stock.quote.changePct)}）
                     </span>
                     <span className="text-sm text-[var(--dim)]">{unitLabel(stock.currency, stock.instrumentType)}</span>
                   </div>
@@ -528,11 +535,17 @@ export function DetailPage({
             {detailTab === "day" && (
               <div role="tabpanel" aria-label="當日">
                 {stock.quote && (
-                  <section aria-label="今日分時線圖" className="mt-4">
+                  <section aria-label="分時線圖" className="mt-4">
                     <h2 className="mb-2 text-base font-semibold">
-                      今日分時
+                      {stock.quote.intraday.state === "last" && stock.quote.intraday.date
+                        ? `${stock.quote.intraday.date.slice(5).replace("-", "/")}${stock.quote.intraday.sessionLabel ? ` ${stock.quote.intraday.sessionLabel}` : ""} 分時`
+                        : stock.quote.intraday.state === "preopen"
+                          ? "分時 · 未開盤"
+                          : stock.quote.intraday.sessionLabel
+                            ? `${stock.quote.intraday.sessionLabel}分時`
+                            : "今日分時"}
                       <span className={`ml-2 font-mono text-sm font-normal ${trendClass(stock.quote.change)}`}>
-                        {fmtPrice(stock.quote.price)}（{fmtPct(stock.quote.changePct)}）
+                        {fmtQuotePrice(stock.quote.price, stock.instrumentType)}（{fmtPct(stock.quote.changePct)}）
                       </span>
                     </h2>
                     <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3">
@@ -541,24 +554,45 @@ export function DetailPage({
                         intraday={stock.quote.intraday}
                         prevClose={stock.quote.prevClose}
                         change={stock.quote.change}
-                        market={stock.currency === "TWD" ? "tw" : "us"}
+                        market={
+                          stock.instrumentType === "FUTURE"
+                            ? "futures"
+                            : stock.currency === "TWD"
+                              ? "tw"
+                              : "us"
+                        }
+                        baselineLabel={stock.instrumentType === "FUTURE" ? "參考價" : "昨收"}
+                        integerPrice={stock.instrumentType === "FUTURE"}
                       />
                     </div>
                   </section>
                 )}
 
                 <section aria-label="報價明細" className="mt-5 grid grid-cols-3 gap-x-4 gap-y-4 sm:grid-cols-4">
-                  <Stat label="開盤" value={fmtPrice(stock.dayOpen)} loading={detailLoading} />
-                  <Stat label="最高" value={fmtPrice(stock.dayHigh)} loading={detailLoading} />
-                  <Stat label="最低" value={fmtPrice(stock.dayLow)} loading={detailLoading} />
-                  <Stat label="前收" value={fmtPrice(stock.quote?.prevClose)} />
+                  <Stat label="開盤" value={fmtQuotePrice(stock.dayOpen, stock.instrumentType)} loading={detailLoading} />
+                  <Stat label="最高" value={fmtQuotePrice(stock.dayHigh, stock.instrumentType)} loading={detailLoading} />
+                  <Stat label="最低" value={fmtQuotePrice(stock.dayLow, stock.instrumentType)} loading={detailLoading} />
+                  <Stat
+                    label={stock.instrumentType === "FUTURE" ? "參考價" : "前收"}
+                    value={fmtQuotePrice(stock.quote?.prevClose, stock.instrumentType)}
+                  />
                   {stock.instrumentType !== "INDEX" && (
                     <Stat
                       loading={detailLoading}
-                      label={stock.currency === "TWD" ? "成交量（張）" : "成交量（股）"}
+                      label={
+                        stock.instrumentType === "FUTURE"
+                          ? "成交量（口）"
+                          : stock.currency === "TWD"
+                            ? "成交量（張）"
+                            : "成交量（股）"
+                      }
                       value={
                         stock.volume != null
-                          ? fmtInt(stock.currency === "TWD" ? stock.volume / 1000 : stock.volume)
+                          ? fmtInt(
+                              stock.instrumentType === "FUTURE" || stock.currency !== "TWD"
+                                ? stock.volume
+                                : stock.volume / 1000,
+                            )
                           : "—"
                       }
                     />
@@ -590,7 +624,7 @@ export function DetailPage({
                     K 線
                     {rangeStats && (
                       <span className={`ml-2 font-mono text-sm font-normal ${trendClass(rangeStats.change)}`}>
-                        區間 {fmtSigned(rangeStats.change)}（{fmtPct(rangeStats.pct)}）
+                        區間 {fmtQuoteChange(rangeStats.change, stock.instrumentType)}（{fmtPct(rangeStats.pct)}）
                       </span>
                     )}
                   </h2>
@@ -622,10 +656,13 @@ export function DetailPage({
                       volumeUnit={
                         stock.instrumentType === "INDEX"
                           ? null
-                          : stock.currency === "TWD"
-                            ? "張"
-                            : "股"
+                          : stock.instrumentType === "FUTURE"
+                            ? "口"
+                            : stock.currency === "TWD"
+                              ? "張"
+                              : "股"
                       }
+                      integerPrice={stock.instrumentType === "FUTURE"}
                     />
                   </div>
                 )}
@@ -647,6 +684,7 @@ export function DetailPage({
               <TwentyDaySection
                 bars={allBars}
                 currency={stock.currency}
+                instrumentType={stock.instrumentType}
                 loading={barsQuery.isPending}
                 error={barsQuery.error != null}
               />
@@ -665,14 +703,17 @@ export function DetailPage({
 function TwentyDaySection({
   bars,
   currency,
+  instrumentType,
   loading,
   error,
 }: {
   bars: Bar[];
   currency: string;
+  instrumentType: string;
   loading: boolean;
   error: boolean;
 }) {
+  const isFuture = instrumentType === "FUTURE";
   return (
     <section role="tabpanel" aria-label="近 20 日行情" className="mt-4">
       <h2 className="mb-2 text-base font-semibold">近 20 日行情</h2>
@@ -693,7 +734,7 @@ function TwentyDaySection({
                 <th className="px-3 py-2 text-right font-medium">最低</th>
                 <th className="px-3 py-2 text-right font-medium">收盤</th>
                 <th className="px-3 py-2 text-right font-medium">漲跌</th>
-                <th className="px-3 py-2 text-right font-medium">{currency === "TWD" ? "成交量（張）" : "成交量（股）"}</th>
+                <th className="px-3 py-2 text-right font-medium">{isFuture ? "成交量（口）" : currency === "TWD" ? "成交量（張）" : "成交量（股）"}</th>
               </tr>
             </thead>
             <tbody className="font-mono">
@@ -703,12 +744,12 @@ function TwentyDaySection({
                 return (
                   <tr key={b.date} className="border-b border-[var(--border)] last:border-0">
                     <td className="px-3 py-1.5">{fmtDayLabel(b.date)}</td>
-                    <td className="px-3 py-1.5 text-right">{fmtPrice(b.open)}</td>
-                    <td className="px-3 py-1.5 text-right">{fmtPrice(b.high)}</td>
-                    <td className="px-3 py-1.5 text-right">{fmtPrice(b.low)}</td>
-                    <td className="px-3 py-1.5 text-right">{fmtPrice(b.close)}</td>
-                    <td className={`px-3 py-1.5 text-right ${trendClass(chg)}`}>{fmtSigned(chg)}</td>
-                    <td className="px-3 py-1.5 text-right">{b.volume != null ? fmtInt(currency === "TWD" ? b.volume / 1000 : b.volume) : "—"}</td>
+                    <td className="px-3 py-1.5 text-right">{fmtQuotePrice(b.open, instrumentType)}</td>
+                    <td className="px-3 py-1.5 text-right">{fmtQuotePrice(b.high, instrumentType)}</td>
+                    <td className="px-3 py-1.5 text-right">{fmtQuotePrice(b.low, instrumentType)}</td>
+                    <td className="px-3 py-1.5 text-right">{fmtQuotePrice(b.close, instrumentType)}</td>
+                    <td className={`px-3 py-1.5 text-right ${trendClass(chg)}`}>{fmtQuoteChange(chg, instrumentType)}</td>
+                    <td className="px-3 py-1.5 text-right">{b.volume != null ? fmtInt(isFuture || currency !== "TWD" ? b.volume : b.volume / 1000) : "—"}</td>
                   </tr>
                 );
               })}

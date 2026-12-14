@@ -1,7 +1,9 @@
 // 股票看盤 actions — 分頁（固定庫存清單＋固定新聞分頁＋自選類分頁）、
 // 即時行情（台股上市/上櫃股票、ETF 與台股指數以證交所 MIS 即時報價為
 // 主來源，批次查詢；歷史 K 線/30 日走勢、美股與 MIS 失敗備援用 Yahoo
-// Finance，櫃買指數歷史用櫃買中心官方資料）、產業分類用證交所
+// Finance，櫃買指數歷史用櫃買中心官方資料；台指期近月即時報價用鉅亨網
+// 公開報價 API、歷史日 K 用期交所官方每日行情下載，見台指期段落）、
+// 產業分類用證交所
 // 33 類（上市 t187ap03_L＋上櫃 mopsfin_t187ap03_O，24 小時快取，
 // 供 3D 全景主題配件）、清單小線圖是當日分時
 // （MIS 快照盤中每 10 秒累積一點＋定時累積排程保底，Yahoo 分時補齊已走過的
@@ -59,8 +61,12 @@ interface QuotePayload {
   quoteTime: number; // epoch ms of the quote itself
   bars: Bar[];
   // 報價來源：mis=證交所 MIS 即時報價、yahoo=Yahoo Finance、
-  // tpex=櫃買中心官方指數資料。舊快照可能沒有，讀取時視為 null。
-  source?: "mis" | "yahoo" | "tpex";
+  // tpex=櫃買中心官方指數資料、cnyes=鉅亨網公開報價（台指期）。
+  // 舊快照可能沒有，讀取時視為 null。
+  source?: "mis" | "yahoo" | "tpex" | "cnyes";
+  // 台指期近月合約月份 yyyyMM（如 202612），依結算日（每月第三個
+  // 星期三）規則推算、自動換月；其他商品無此欄。
+  contractMonth?: string;
   // 盤前試撮價（MIS pz）：只在尚無正式成交（z='-'）時有值，
   // 僅供顯示標示，不當現價、不進損益/漲跌計算。
   trialPrice?: number | null;
@@ -81,8 +87,14 @@ interface QuotePayload {
 }
 
 interface IntradaySeries {
-  date: string; // yyyy-mm-dd（市場時區：台股台北、美股紐約）
+  date: string; // yyyy-mm-dd（市場時區：台股台北、美股紐約；期貨為盤別起始日）
   points: [number, number][]; // [epoch ms, price]，依時間排序
+  // 期貨盤別（台指期日盤 08:45–13:45／夜盤 15:00–次日 05:00，跨午夜）：
+  // 有 startEpoch/endEpoch 時以 epoch 區間判定點的歸屬與 x 軸尺度，
+  // 不用單日時段的分鐘數邏輯。股票/指數無此三欄。
+  sessionLabel?: "日盤" | "夜盤";
+  startEpoch?: number;
+  endEpoch?: number;
 }
 
 interface ChipsDay {
@@ -181,9 +193,22 @@ interface MarketSession {
 const TW_SESSION: MarketSession = { timeZone: "Asia/Taipei", openMin: 9 * 60, closeMin: 13 * 60 + 30 };
 const US_SESSION: MarketSession = { timeZone: "America/New_York", openMin: 9 * 60 + 30, closeMin: 16 * 60 };
 
-/** 台股（含台股指數）用台北時段，其餘（美股/美股指數）用紐約時段。 */
+/** 台指期近月在系統內的 symbol（與 Yahoo 的 TXF 美股 ETF 區隔）。 */
+const TX_SYMBOL = "TXF.TAIFEX";
+function isTxSymbol(symbol: string): boolean {
+  return symbol === TX_SYMBOL;
+}
+
+/** 台股（含台股指數）用台北時段，其餘（美股/美股指數）用紐約時段。
+ * 台指期有自己的日/夜盤邏輯（見台指期段落），這裡回台北時段只是
+ * 讓共用路徑不誤判成美股；期貨分時不走單日時段判定。 */
 function sessionFor(symbol: string): MarketSession {
-  if (symbol.endsWith(".TW") || symbol.endsWith(".TWO") || symbol in MIS_INDEX_CHANNELS) {
+  if (
+    symbol.endsWith(".TW") ||
+    symbol.endsWith(".TWO") ||
+    symbol in MIS_INDEX_CHANNELS ||
+    isTxSymbol(symbol)
+  ) {
     return TW_SESSION;
   }
   return US_SESSION;
@@ -234,13 +259,19 @@ function normalizeIntradayPoints(
   points: [number, number][],
   date: string,
   session: MarketSession,
+  bounds?: { startEpoch: number; endEpoch: number },
 ): [number, number][] {
   const byBucket = new Map<number, [number, number]>();
   for (const [ts, price] of points) {
     if (!Number.isFinite(ts) || !Number.isFinite(price) || price <= 0) continue;
-    const parts = tzParts(ts, session.timeZone);
-    if (parts.date !== date) continue;
-    if (parts.minutes < session.openMin || parts.minutes > session.closeMin + 10) continue;
+    if (bounds) {
+      // 期貨盤別以 epoch 區間判定（夜盤跨午夜，不能用單日分鐘數）。
+      if (ts < bounds.startEpoch - 60_000 || ts > bounds.endEpoch + 10 * 60_000) continue;
+    } else {
+      const parts = tzParts(ts, session.timeZone);
+      if (parts.date !== date) continue;
+      if (parts.minutes < session.openMin || parts.minutes > session.closeMin + 10) continue;
+    }
     byBucket.set(Math.floor(ts / 10_000), [ts, price]);
   }
   return [...byBucket.values()].sort((a, b) => a[0] - b[0]);
@@ -258,6 +289,28 @@ function mergeIntraday(
 ): IntradaySeries | undefined {
   if (!base) return override;
   if (!override) return base;
+  // 期貨盤別系列（有 startEpoch）：同一盤合併、不同盤取較新的那盤；
+  // 與舊格式系列相遇時以盤別系列為準。
+  if (base.startEpoch != null || override.startEpoch != null) {
+    if (base.startEpoch == null) return override;
+    if (override.startEpoch == null) return base;
+    if (base.startEpoch !== override.startEpoch) {
+      return base.startEpoch > override.startEpoch ? base : override;
+    }
+    const bounds = {
+      startEpoch: override.startEpoch,
+      endEpoch: override.endEpoch ?? base.endEpoch ?? override.startEpoch,
+    };
+    return {
+      ...override,
+      points: normalizeIntradayPoints(
+        [...base.points, ...override.points],
+        override.date,
+        session,
+        bounds,
+      ),
+    };
+  }
   if (base.date !== override.date) return base.date > override.date ? base : override;
   return {
     date: base.date,
@@ -271,6 +324,19 @@ function appendIntradayPoint(
   epochMs: number,
   price: number,
 ): QuotePayload {
+  if (isTxSymbol(payload.symbol)) {
+    // 台指期依盤別累積：點落在進行中的盤，或剛結束的那盤（收盤點）。
+    const fut = futuresSessionAt(epochMs) ?? lastFuturesSession(epochMs);
+    if (!fut || epochMs > fut.endEpoch + 10 * 60_000) return payload;
+    const series: IntradaySeries = {
+      date: fut.startDate,
+      points: [[epochMs, price]],
+      sessionLabel: fut.label,
+      startEpoch: fut.startEpoch,
+      endEpoch: fut.endEpoch,
+    };
+    return { ...payload, intraday: mergeIntraday(payload.intraday, series, TW_SESSION) };
+  }
   const session = sessionFor(payload.symbol);
   const parts = tzParts(epochMs, session.timeZone);
   if (parts.weekday === 0 || parts.weekday === 6) return payload;
@@ -689,6 +755,12 @@ function twIntradayNow(): boolean {
  * （走 Yahoo 備援）、假日休市一律 60 秒。
  */
 function quoteStaleMs(item: { symbol: string; code: string }): number {
+  // 台指期：日盤/夜盤進行中 4 秒（鉅亨報價有 4 秒共用快取＋失敗
+  // 退避保護），盤與盤之間/假日 60 秒。
+  if (isTxSymbol(item.symbol)) {
+    if (Date.now() < cnyesBackoffUntil) return 60_000;
+    return futuresSessionAt(Date.now()) ? 4_000 : 60_000;
+  }
   if (!twIntradayNow()) return 60_000;
   if (lastMisMarketState === "holiday") return 60_000;
   if (Date.now() < misBackoffUntil) return 60_000;
@@ -914,6 +986,21 @@ function intradayHasGap(
  * （開盤日未開盤線圖為空，昨天的線今天不顯示）。
  */
 function intradayBackfillDue(payload: QuotePayload): boolean {
+  if (isTxSymbol(payload.symbol)) {
+    // 台指期分時由鉅亨 5 分 K 補齊（fetchTxQuote 內處理）：目前盤/
+    // 最近一盤的線缺失或尾段缺口超過 10 分鐘、且距上次補齊超過
+    // 10 分鐘才需要排程修復。
+    const fut = futuresSessionAt(Date.now()) ?? lastFuturesSession(Date.now());
+    if (!fut) return false;
+    if (Date.now() - (payload.intradayFetchedAt ?? 0) < 10 * 60_000) return false;
+    const series = payload.intraday;
+    if (!series || series.startEpoch !== fut.startEpoch || series.points.length === 0) {
+      return true;
+    }
+    const lastTs = series.points[series.points.length - 1]?.[0] ?? 0;
+    const elapsedEnd = Math.min(Date.now(), fut.endEpoch);
+    return elapsedEnd - lastTs > 10 * 60_000;
+  }
   const session = sessionFor(payload.symbol);
   const now = tzParts(Date.now(), session.timeZone);
   const sinceTry = Date.now() - (payload.intradayFetchedAt ?? 0);
@@ -941,6 +1028,8 @@ async function maybeBackfillIntraday(
   payload: QuotePayload,
   signal: AbortSignal,
 ): Promise<QuotePayload> {
+  // 台指期不走 Yahoo 分時補齊（Yahoo 無台指期），fetchTxQuote 已處理。
+  if (isTxSymbol(payload.symbol)) return payload;
   if (!intradayBackfillDue(payload)) return payload;
   const fetched = await fetchYahooIntraday(payload.symbol, signal).catch(() => null);
   const session = sessionFor(payload.symbol);
@@ -963,6 +1052,8 @@ async function fetchQuoteWithMis(
   signal: AbortSignal,
   opts?: { backfillIntraday?: boolean },
 ): Promise<QuotePayload> {
+  // 台指期近月走自己的來源（鉅亨即時報價＋期交所歷史），不進 MIS/Yahoo。
+  if (isTxSymbol(item.symbol)) return fetchTxQuote(existing, signal, opts);
   // 分時補齊（Yahoo 5 分 K）不擋報價刷新：清單/詳情的即時路徑
   // 不補（每檔多一次 Yahoo 請求、MIS 故障退 Yahoo 時更慢），只在
   // 盤中定時累積排程的背景路徑補齊缺段。
@@ -1059,6 +1150,558 @@ async function fetchQuoteWithMis(
     intradayFetchedAt: existing?.intradayFetchedAt,
   };
   return finish(merged);
+}
+
+// ---------------------------------------------------------------------------
+// 台指期近月（TX）：日盤 08:45–13:45、夜盤 15:00–次日 05:00（台北），
+// 夜盤歸屬下一個交易日（週五夜盤歸週一）。加入代號認得 WTX&（期貨商
+// 連續合約代號）、TX、TXF、TXF1!、台指期等（見 resolveInput），一律
+// 對應近月連續、自動換月；只能加自選類分頁，不進庫存損益。
+//
+// 資料來源（2026-12-14 實測）：
+// - 即時報價：鉅亨網公開報價 API（ws.api.cnyes.com，TWF:TXF:FUTURES
+//   近月連續，含現價/漲跌/開高低/參考價/成交量（口）/報價時間），
+//   夜盤實測報價時間落後牆鐘約 15–60 秒（負載平衡快照偶爾倒退，
+//   組裝時以報價時間/量/高低只進不退保護）；5 分 K 同來源補分時。
+// - 期交所行情資訊網（mis.taifex.com.tw）是官方即時來源，但從本
+//   server 連線實測回 Cloudflare 520／逾時，無法使用；期交所
+//   OpenAPI（DailyMarketReportFut）只有前一交易日收盤後資料，
+//   不適合盤中。歷史日 K 改用期交所官方每日行情下載 CSV
+//   （www.taifex.com.tw/cht/3/futDataDown，Big5、一次約一個月），
+//   取一般交易時段（日盤）近月合約組 K 線/近 20 日；盤中今日 bar
+//   以鉅亨日盤報價疊加，收盤後 CSV 公布即以官方為準。
+// - 漲跌基準是參考價（日盤＝前一交易日結算價、夜盤＝當日日盤
+//   結算價），存在 prevClose，畫面標「參考價」不標昨收。
+// ---------------------------------------------------------------------------
+
+interface FuturesSession {
+  kind: "day" | "night";
+  label: "日盤" | "夜盤";
+  startDate: string; // 盤別起始日（台北 yyyy-mm-dd）
+  tradingDate: string; // 歸屬交易日（夜盤＝下一個平日）
+  startEpoch: number;
+  endEpoch: number;
+}
+
+function isoAddDays(iso: string, days: number): string {
+  const d = new Date(`${iso}T12:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
+}
+
+function weekdayOfIso(iso: string): number {
+  return new Date(`${iso}T12:00:00Z`).getUTCDay();
+}
+
+function nextWeekdayIso(iso: string): string {
+  let cursor = isoAddDays(iso, 1);
+  while (weekdayOfIso(cursor) === 0 || weekdayOfIso(cursor) === 6) {
+    cursor = isoAddDays(cursor, 1);
+  }
+  return cursor;
+}
+
+/** 某台北日期前後數日的台指期盤別（平日日盤＋夜盤），依開始時間排序。 */
+function futuresSessionsAround(epochMs: number): FuturesSession[] {
+  const today = taipeiDateFmt.format(new Date(epochMs));
+  const sessions: FuturesSession[] = [];
+  for (let offset = -3; offset <= 3; offset++) {
+    const date = isoAddDays(today, offset);
+    const weekday = weekdayOfIso(date);
+    if (weekday === 0 || weekday === 6) continue;
+    sessions.push({
+      kind: "day",
+      label: "日盤",
+      startDate: date,
+      tradingDate: date,
+      startEpoch: zonedEpochMs(date, 8 * 60 + 45, "Asia/Taipei"),
+      endEpoch: zonedEpochMs(date, 13 * 60 + 45, "Asia/Taipei"),
+    });
+    sessions.push({
+      kind: "night",
+      label: "夜盤",
+      startDate: date,
+      tradingDate: nextWeekdayIso(date),
+      startEpoch: zonedEpochMs(date, 15 * 60, "Asia/Taipei"),
+      // 次日 05:00：分鐘數超過 1440，zonedEpochMs 會正確跨日。
+      endEpoch: zonedEpochMs(date, 24 * 60 + 5 * 60, "Asia/Taipei"),
+    });
+  }
+  return sessions.sort((a, b) => a.startEpoch - b.startEpoch);
+}
+
+/** 現在進行中的盤別（假日曆法上仍算進行中，實際有無成交由報價時間判定）。 */
+function futuresSessionAt(epochMs: number): FuturesSession | null {
+  return (
+    futuresSessionsAround(epochMs).find(
+      (s) => epochMs >= s.startEpoch && epochMs <= s.endEpoch,
+    ) ?? null
+  );
+}
+
+/** 最近一個已開始的盤別（含進行中）。 */
+function lastFuturesSession(epochMs: number): FuturesSession | null {
+  const started = futuresSessionsAround(epochMs).filter((s) => s.startEpoch <= epochMs);
+  return started[started.length - 1] ?? null;
+}
+
+/** 下一個將開始的盤別（未開盤標示用）。 */
+function nextFuturesSession(epochMs: number): FuturesSession | null {
+  return futuresSessionsAround(epochMs).find((s) => s.startEpoch > epochMs) ?? null;
+}
+
+/**
+ * 這份報價屬於哪一盤：進行中的盤且報價時間不早於開盤前 30 分鐘
+ * （含開盤前指示價）就歸目前盤；否則歸報價時間所屬/之前最近的盤
+ * （假日盤中報價停在上一盤、盤與盤之間報價是剛結束那盤，都正確
+ * 顯示最近一盤而不是空線）。
+ */
+function relevantFuturesSession(nowMs: number, quoteTime: number): FuturesSession {
+  const current = futuresSessionAt(nowMs);
+  if (current && quoteTime >= current.startEpoch - 30 * 60_000) return current;
+  const found =
+    lastFuturesSession(Math.max(quoteTime, 0)) ??
+    current ??
+    lastFuturesSession(nowMs) ??
+    nextFuturesSession(nowMs);
+  if (found) return found;
+  // 理論上不會走到（前後三日必有盤別），給一個保底值避免 throw。
+  const today = taipeiDateFmt.format(new Date(nowMs));
+  return {
+    kind: "day",
+    label: "日盤",
+    startDate: today,
+    tradingDate: today,
+    startEpoch: zonedEpochMs(today, 8 * 60 + 45, "Asia/Taipei"),
+    endEpoch: zonedEpochMs(today, 13 * 60 + 45, "Asia/Taipei"),
+  };
+}
+
+/** 每月第三個星期三（台指期最後結算日，假日順延的細節不另處理）。 */
+function thirdWednesday(year: number, month: number): string {
+  const first = new Date(Date.UTC(year, month - 1, 1));
+  const offset = (3 - first.getUTCDay() + 7) % 7; // 到第一個星期三
+  const day = 1 + offset + 14;
+  return `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+}
+
+/** 某交易日的近月合約月份 yyyyMM：結算日（含）前是當月，之後換次月。 */
+function frontContractMonth(tradingDateIso: string): string {
+  const [y = 2026, m = 1] = tradingDateIso.split("-").map(Number);
+  if (tradingDateIso <= thirdWednesday(y, m)) {
+    return `${y}${String(m).padStart(2, "0")}`;
+  }
+  const next = new Date(Date.UTC(y, m, 1));
+  return `${next.getUTCFullYear()}${String(next.getUTCMonth() + 1).padStart(2, "0")}`;
+}
+
+/** 帶逾時的 fetch（外部 signal 中止也一併中止）。 */
+async function fetchWithTimeout(
+  url: string,
+  signal: AbortSignal,
+  timeoutMs: number,
+  init?: RequestInit,
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const onAbort = () => controller.abort();
+  signal.addEventListener("abort", onAbort, { once: true });
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener("abort", onAbort);
+  }
+}
+
+const CNYES_HEADERS = {
+  "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
+  Referer: "https://www.cnyes.com/futures/",
+  Accept: "application/json",
+};
+
+interface CnyesTxQuote {
+  price: number;
+  refPrice: number; // 參考價（昨結算/日盤結算）
+  open: number | null;
+  high: number | null;
+  low: number | null;
+  volumeLots: number | null; // 成交量（口）
+  quoteTime: number; // epoch ms
+  week52High: number | null;
+  week52Low: number | null;
+}
+
+// 鉅亨報價流量保護＋共用快取：4 秒（client 盤中 5 秒輪詢，每輪拿到
+// 新快照；清單/詳情重疊請求共用同一份），失敗指數退避（30 秒起、
+// 上限 5 分鐘），退避期間 quoteStaleMs 降回 60 秒、不硬打。
+const CNYES_CACHE_MS = 4_000;
+let cnyesCache: { quote: CnyesTxQuote; at: number } | null = null;
+let cnyesBackoffUntil = 0;
+let cnyesFailCount = 0;
+let cnyesInFlight: Promise<CnyesTxQuote> | null = null;
+
+async function getCnyesTxQuote(signal: AbortSignal): Promise<CnyesTxQuote> {
+  if (cnyesCache && Date.now() - cnyesCache.at < CNYES_CACHE_MS) return cnyesCache.quote;
+  if (Date.now() < cnyesBackoffUntil) throw new Error("鉅亨報價暫時無法取得（退避中）");
+  if (cnyesInFlight) return cnyesInFlight;
+  const task = (async (): Promise<CnyesTxQuote> => {
+    try {
+      const res = await fetchWithTimeout(
+        "https://ws.api.cnyes.com/ws/api/v1/quote/quotes/TWF:TXF:FUTURES",
+        signal,
+        8_000,
+        { headers: CNYES_HEADERS },
+      );
+      if (!res.ok) throw new Error(`鉅亨報價回應 ${res.status}`);
+      const json = (await res.json()) as {
+        statusCode?: number;
+        data?: Array<Record<string, unknown>>;
+      };
+      const row = json.data?.[0];
+      const num = (key: string): number | null => {
+        const v = row?.[key];
+        const n = typeof v === "number" ? v : typeof v === "string" ? Number(v) : NaN;
+        return Number.isFinite(n) && n > 0 ? n : null;
+      };
+      // 欄位（2026-12-14 夜盤實測）：6=現價、21=參考價、19=開盤、
+      // 12=最高、13=最低、200013=成交量（口）、200007=報價時間（秒）、
+      // 75/76=52 週高/低。
+      const price = num("6");
+      const refPrice = num("21");
+      const quoteSec = num("200007");
+      if (!row || price == null || refPrice == null || quoteSec == null) {
+        throw new Error("鉅亨台指期報價欄位不完整");
+      }
+      const quote: CnyesTxQuote = {
+        price,
+        refPrice,
+        open: num("19"),
+        high: num("12"),
+        low: num("13"),
+        volumeLots: num("200013"),
+        quoteTime: quoteSec * 1000,
+        week52High: num("75"),
+        week52Low: num("76"),
+      };
+      cnyesCache = { quote, at: Date.now() };
+      cnyesFailCount = 0;
+      return quote;
+    } catch (err) {
+      cnyesFailCount += 1;
+      cnyesBackoffUntil =
+        Date.now() + Math.min(300_000, 30_000 * 2 ** (cnyesFailCount - 1));
+      throw err;
+    } finally {
+      cnyesInFlight = null;
+    }
+  })();
+  cnyesInFlight = task;
+  return task;
+}
+
+/**
+ * 鉅亨 5 分 K 補齊某一盤的分時（盤中開啟 app 也能從開盤畫起）：
+ * 點取每根 5 分 K 的收盤（時間為該根起始），外加第一根的開盤點。
+ * 陣列為新到舊，轉正後回傳；失敗回 null，累積點照常顯示。
+ */
+async function fetchCnyesTxIntraday(
+  session: FuturesSession,
+  signal: AbortSignal,
+): Promise<[number, number][] | null> {
+  const from = Math.floor(session.startEpoch / 1000);
+  const to = Math.floor(Math.min(Date.now(), session.endEpoch) / 1000) + 60;
+  if (to <= from) return null;
+  const url =
+    `https://ws.api.cnyes.com/ws/api/v1/charting/history?symbol=TWF:TXF:FUTURES` +
+    `&resolution=5&from=${from}&to=${to}`;
+  const res = await fetchWithTimeout(url, signal, 8_000, { headers: CNYES_HEADERS });
+  if (!res.ok) return null;
+  const json = (await res.json()) as {
+    data?: { t?: number[]; o?: (number | null)[]; c?: (number | null)[] };
+  };
+  const t = json.data?.t ?? [];
+  const opens = json.data?.o ?? [];
+  const closes = json.data?.c ?? [];
+  const points: [number, number][] = [];
+  for (let i = t.length - 1; i >= 0; i--) {
+    const ts = (t[i] ?? 0) * 1000;
+    const close = closes[i];
+    if (ts < session.startEpoch - 60_000 || ts > session.endEpoch) continue;
+    if (points.length === 0) {
+      const open = opens[i];
+      if (open != null && Number.isFinite(open) && open > 0) {
+        points.push([Math.max(ts, session.startEpoch), open]);
+      }
+    }
+    if (close != null && Number.isFinite(close) && close > 0) {
+      points.push([ts + 5 * 60_000, close]);
+    }
+  }
+  return points.length > 0 ? points : null;
+}
+
+/**
+ * 期交所官方每日行情下載（CSV、Big5、一次約一個月）組近 3 個月
+ * 日 K：取一般交易時段（日盤）列、每日近月合約（結算日規則推算，
+ * 查無該月列時改取未平倉最大者）。成交量單位為口。
+ */
+async function fetchTxHistory(signal: AbortSignal): Promise<Bar[]> {
+  const todayIso = taipeiDateFmt.format(new Date());
+  const chunks: [string, string][] = [];
+  for (let back = 3; back >= 0; back--) {
+    const end = isoAddDays(todayIso, -30 * back);
+    const start = isoAddDays(end, -29);
+    chunks.push([start, end]);
+  }
+  const slash = (iso: string) => iso.replace(/-/g, "/");
+  const settled = await Promise.allSettled(
+    chunks.map(async ([start, end]) => {
+      const url =
+        `https://www.taifex.com.tw/cht/3/futDataDown?down_type=1&commodity_id=TX` +
+        `&queryStartDate=${encodeURIComponent(slash(start))}` +
+        `&queryEndDate=${encodeURIComponent(slash(end))}`;
+      const res = await fetchWithTimeout(url, signal, 20_000, {
+        headers: { "User-Agent": CNYES_HEADERS["User-Agent"] },
+      });
+      if (!res.ok) throw new Error(`期交所每日行情回應 ${res.status}`);
+      const buf = new Uint8Array(await res.arrayBuffer());
+      // CSV 是 Big5，但我們只需要數字欄位：以 byte 對 byte 轉字串
+      // （不依賴 runtime 是否支援 Big5 解碼），中文欄位不解析；
+      // 日盤/夜盤改以結算價欄位判定（日盤有結算價與未平倉，
+      // 夜盤兩者皆為 '-'，2026-12-14 實測）。
+      let text = "";
+      for (let i = 0; i < buf.length; i += 8192) {
+        text += String.fromCharCode(...buf.subarray(i, i + 8192));
+      }
+      return text;
+    }),
+  );
+  const texts = settled.flatMap((r) => (r.status === "fulfilled" ? [r.value] : []));
+  if (texts.length === 0) throw new Error("期交所每日行情抓取失敗");
+  // 日期 → 該日日盤各月份列
+  const byDate = new Map<string, { month: string; bar: Bar; openInterest: number }[]>();
+  for (const text of texts) {
+    for (const line of text.split(/\r?\n/)) {
+      const cols = line.split(",");
+      if (cols.length < 18) continue;
+      const date = (cols[0] ?? "").trim().replace(/\//g, "-");
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) continue;
+      // 只取日盤（一般交易時段）：結算價與未平倉有值；夜盤列為 '-'。
+      if (parseNumOrNull(cols[10]) == null || parseNumOrNull(cols[11]) == null) continue;
+      const month = (cols[2] ?? "").trim();
+      const close = parseNumOrNull(cols[6]);
+      if (!/^\d{6}$/.test(month) || close == null) continue;
+      const rows = byDate.get(date) ?? [];
+      rows.push({
+        month,
+        openInterest: parseNumOrNull(cols[11]) ?? 0,
+        bar: {
+          date,
+          open: parseNumOrNull(cols[3]),
+          high: parseNumOrNull(cols[4]),
+          low: parseNumOrNull(cols[5]),
+          close,
+          volume: parseNumOrNull(cols[9]),
+        },
+      });
+      byDate.set(date, rows);
+    }
+  }
+  const bars: Bar[] = [];
+  for (const date of [...byDate.keys()].sort()) {
+    const rows = byDate.get(date) ?? [];
+    const front = frontContractMonth(date);
+    const picked =
+      rows.find((r) => r.month === front) ??
+      rows.slice().sort((a, b) => b.openInterest - a.openInterest)[0];
+    if (picked) bars.push(picked.bar);
+  }
+  if (bars.length === 0) throw new Error("期交所每日行情查無台指期資料");
+  return bars.slice(-90);
+}
+
+/**
+ * 台指期近月報價組裝：鉅亨即時報價（現價/參考價/當盤開高低/量）＋
+ * 當盤分時（5 分 K 補齊＋快照累積）＋期交所官方日 K 歷史（缺日/
+ * 太舊才重抓，失敗保留舊歷史並退避）。鉅亨失敗時 throw，呼叫端
+ * 保留舊快照顯示（refreshEach 錯誤處理＋逐檔退避）。
+ */
+async function fetchTxQuote(
+  existing: QuotePayload | undefined,
+  signal: AbortSignal,
+  opts?: { backfillIntraday?: boolean },
+): Promise<QuotePayload> {
+  const quote = await getCnyesTxQuote(signal);
+  const nowMs = Date.now();
+  const session = relevantFuturesSession(nowMs, quote.quoteTime);
+  const inSession = nowMs >= session.startEpoch && nowMs <= session.endEpoch;
+  const todayIso = taipeiDateFmt.format(new Date(nowMs));
+
+  // 同一盤的舊快照保護：鉅亨負載平衡偶爾回較舊快照（報價時間倒退、
+  // 量變小），現價不退回舊值，高/低/量只進不退。
+  const sameSessionExisting =
+    existing?.intraday?.startEpoch === session.startEpoch ? existing : undefined;
+  const quoteIsOlder =
+    sameSessionExisting != null && quote.quoteTime < sameSessionExisting.quoteTime - 5_000;
+  const price = quoteIsOlder ? sameSessionExisting.price : quote.price;
+  const quoteTime = quoteIsOlder ? sameSessionExisting.quoteTime : quote.quoteTime;
+  const dayHigh =
+    quote.high != null && sameSessionExisting?.dayHigh != null
+      ? Math.max(quote.high, sameSessionExisting.dayHigh)
+      : (quote.high ?? sameSessionExisting?.dayHigh ?? null);
+  const dayLow =
+    quote.low != null && sameSessionExisting?.dayLow != null
+      ? Math.min(quote.low, sameSessionExisting.dayLow)
+      : (quote.low ?? sameSessionExisting?.dayLow ?? null);
+  const volume =
+    quote.volumeLots != null && sameSessionExisting?.volume != null
+      ? Math.max(quote.volumeLots, sameSessionExisting.volume)
+      : (quote.volumeLots ?? sameSessionExisting?.volume ?? null);
+
+  // 當盤分時：既有累積為底，缺開盤段/尾段缺口時以鉅亨 5 分 K 補齊
+  // （節流：盤中距上次補齊 60 秒、收盤後 10 分鐘；排程修復強制補）。
+  let series: IntradaySeries =
+    existing?.intraday?.startEpoch === session.startEpoch
+      ? existing.intraday
+      : {
+          date: session.startDate,
+          points: [],
+          sessionLabel: session.label,
+          startEpoch: session.startEpoch,
+          endEpoch: session.endEpoch,
+        };
+  let intradayFetchedAt = existing?.intradayFetchedAt;
+  const lastPointTs = series.points[series.points.length - 1]?.[0] ?? 0;
+  const elapsedEnd = Math.min(nowMs, session.endEpoch);
+  const gapDue =
+    series.points.length === 0 ||
+    (series.points[0]?.[0] ?? Infinity) > session.startEpoch + 10 * 60_000 ||
+    elapsedEnd - lastPointTs > 10 * 60_000;
+  const throttleMs = inSession ? 60_000 : 10 * 60_000;
+  if (
+    (opts?.backfillIntraday || gapDue) &&
+    nowMs - (intradayFetchedAt ?? 0) > throttleMs &&
+    quote.quoteTime >= session.startEpoch - 30 * 60_000
+  ) {
+    const fetched = await fetchCnyesTxIntraday(session, signal).catch(() => null);
+    intradayFetchedAt = nowMs;
+    if (fetched) {
+      series = {
+        ...series,
+        points: normalizeIntradayPoints(
+          [...fetched, ...series.points],
+          session.startDate,
+          TW_SESSION,
+          { startEpoch: session.startEpoch, endEpoch: session.endEpoch },
+        ),
+      };
+    }
+  }
+  // 累積目前報價點：盤中用抓取時刻（鉅亨報價時間落後牆鐘，用它記點
+  // 會讓線尾停在過去），收盤後用報價時間補最後一點。
+  if (quote.quoteTime >= session.startEpoch - 30 * 60_000 && !quoteIsOlder) {
+    const pointTs = inSession ? nowMs : Math.min(quote.quoteTime, session.endEpoch);
+    if (pointTs >= session.startEpoch) {
+      series = {
+        ...series,
+        points: normalizeIntradayPoints(
+          [...series.points, [pointTs, quote.price] as [number, number]],
+          session.startDate,
+          TW_SESSION,
+          { startEpoch: session.startEpoch, endEpoch: session.endEpoch },
+        ),
+      };
+    }
+  }
+  // 開盤價：分時第一點（5 分 K 開盤）比鉅亨報價的開盤欄位更貼近
+  // 當盤第一筆成交（2026-12-14 夜盤實測兩者差 96 點）；第一點不在
+  // 開盤 10 分鐘內時才用報價欄位。
+  const firstPoint = series.points[0];
+  const dayOpen =
+    firstPoint && firstPoint[0] <= session.startEpoch + 10 * 60_000
+      ? firstPoint[1]
+      : (quote.open ?? sameSessionExisting?.dayOpen ?? null);
+
+  // 歷史日 K：缺日/太舊/今日日盤收盤後官方尚未公布時重抓期交所 CSV。
+  let bars = existing?.bars ?? [];
+  let historyDate = existing?.historyDate;
+  let historyRetryAfter = existing?.historyRetryAfter;
+  const lastBar = bars[bars.length - 1];
+  const retryBlocked = historyRetryAfter != null && nowMs < historyRetryAfter;
+  const todayBarMissing =
+    weekdayOfIso(todayIso) >= 1 &&
+    weekdayOfIso(todayIso) <= 5 &&
+    taipeiMinutesOfDay() > 14 * 60 &&
+    (!lastBar || lastBar.date < todayIso);
+  const historyDue =
+    !retryBlocked &&
+    (bars.length < 20 ||
+      !historyDate ||
+      daysBetween(historyDate, todayIso) >= 7 ||
+      (lastBar != null &&
+        hasWeekdayBetween(lastBar.date, todayIso) &&
+        historyDate !== todayIso) ||
+      todayBarMissing);
+  if (historyDue) {
+    const fresh = await fetchTxHistory(signal).catch(() => null);
+    if (fresh) {
+      bars = fresh;
+      historyDate = todayIso;
+      const freshLast = bars[bars.length - 1];
+      // 今日日盤 bar 官方還沒公布：30 分鐘後再試，不等到明天。
+      historyRetryAfter =
+        todayBarMissing && (!freshLast || freshLast.date < todayIso)
+          ? nowMs + 30 * 60_000
+          : undefined;
+    } else {
+      historyRetryAfter = nowMs + (bars.length < 20 ? 5 : 60) * 60_000;
+    }
+  }
+  // 日盤進行中（或剛收盤、官方 CSV 未公布）：今日 bar 以當盤報價疊加，
+  // K 線/近 20 日與現價一致；夜盤不覆寫日盤 bar。
+  if (session.kind === "day") {
+    const todayBar: Bar = {
+      date: session.startDate,
+      open: dayOpen,
+      high: dayHigh,
+      low: dayLow,
+      close: price,
+      volume,
+    };
+    const last = bars[bars.length - 1];
+    if (last && last.date === session.startDate) {
+      // 官方 bar 已公布且已收盤：以官方為準，不再疊加。
+      if (inSession) bars = [...bars.slice(0, -1), todayBar];
+    } else if (!last || session.startDate > last.date) {
+      bars = [...bars, todayBar].slice(-90);
+    }
+  }
+
+  return {
+    symbol: TX_SYMBOL,
+    exchange: "TAIFEX",
+    currency: "TWD",
+    instrumentType: "FUTURE",
+    price,
+    prevClose: quote.refPrice,
+    dayOpen,
+    dayHigh,
+    dayLow,
+    volume,
+    week52High: quote.week52High ?? existing?.week52High ?? null,
+    week52Low: quote.week52Low ?? existing?.week52Low ?? null,
+    marketCap: null,
+    quoteTime,
+    bars,
+    source: "cnyes",
+    trialPrice: null,
+    contractMonth: frontContractMonth(session.tradingDate),
+    historyDate,
+    historyRetryAfter,
+    intraday: series,
+    intradayFetchedAt,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -1250,14 +1893,108 @@ interface ResolvedSymbol {
   isTwStock: boolean;
 }
 
+/** 使用者輸入正規化：去空白、全形英數/符號轉半形、英文字母大寫。 */
+function normalizeSymbolInput(raw: string): string {
+  return raw
+    .trim()
+    .replace(/[！-～]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0))
+    .replace(/　/g, "")
+    .toUpperCase();
+}
+
+/**
+ * 台指期近月的加入代號：WTX& 是期貨商看盤軟體的連續合約代號、
+ * TX 是期交所契約代碼、TXF/TXF1! 是 TradingView 代號，也認中文
+ * 「台指期」。TX/TXF 與美股同名代號衝突時以台指期優先（Mio 的
+ * 使用情境就是台指期）；其他期貨（小台 MTX、微台 TMF 等）尚未支援。
+ */
+const TX_ALIASES = new Set([
+  "WTX&",
+  "WTX",
+  "TX",
+  "TXF",
+  "TXF1",
+  "TXF1!",
+  "TXF!",
+  "TAIFEX:TXF1!",
+  "TAIFEX:TXF",
+  "台指期",
+  "臺指期",
+  "台指期近月",
+  "臺指期近月",
+  "台指期一",
+  "台指近",
+  "大台",
+  "大台指",
+]);
+
+function isTxAlias(input: string): boolean {
+  return TX_ALIASES.has(input);
+}
+
+/** 其他台指期類商品（小台/微台/電子期/金融期）：尚未支援，錯誤訊息明說。 */
+function isOtherFuturesAlias(input: string): boolean {
+  return (
+    // MTX/TMF/TE/TF 同時是美股 ticker，不列入（照美股解析）。
+    ["MXF", "MXF1!", "TMF1!", "EXF", "FXF", "小台", "微台", "小型台指", "微型台指", "電子期", "金融期"].includes(
+      input,
+    ) || /^[A-Z]{2,3}F\d*!$/.test(input)
+  );
+}
+
 /**
  * 接受：台股代號（2330、0050、00632R，可帶 .TW/.TWO）、美股 ticker
- * （NVDA、BRK.B → BRK-B）、指數代號（^TWII、^GSPC）。向 Yahoo 驗證，
- * 查不到回傳 null。
+ * （NVDA、BRK.B → BRK-B）、指數代號（^TWII、^GSPC）、台指期近月
+ * （WTX&、TX、台指期）。台股/美股/指數向 Yahoo 驗證、台指期向
+ * 鉅亨報價驗證，查不到回傳 null。
  */
+function isSupportedSymbolFormat(input: string): boolean {
+  return (
+    isTxAlias(input) ||
+    /^\^[A-Z][A-Z0-9.\-]*$/.test(input) ||
+    /^[0-9]{4,6}[A-Z]?(?:\.(TW|TWO))?$/.test(input) ||
+    /^[A-Z][A-Z0-9.\-/]*$/.test(input)
+  );
+}
+
+/** 加入失敗的明確提示：分清不支援的格式與查無代號，並說明支援
+ * 範圍、庫存清單只接受台股（台指期只能加自選類分頁）。 */
+function addStockFailureMessage(raw: string, tabKind: string): string {
+  const input = normalizeSymbolInput(raw);
+  if (isTxAlias(input)) {
+    return tabKind === "holdings"
+      ? `「${input}」是台指期近月，庫存清單只接受台股持股；台指期請加到自選類分頁。`
+      : `台指期報價暫時無法取得，未加入，請稍後再試。`;
+  }
+  if (isOtherFuturesAlias(input)) {
+    return `「${input}」尚未支援：期貨目前只支援台指期近月（輸入 WTX&、TX 或台指期），小台/微台等其他期貨還不能加入。`;
+  }
+  if (tabKind === "holdings") {
+    return isSupportedSymbolFormat(input) && /^[0-9]/.test(input)
+      ? `查無台股代號 ${input}，未加入。庫存清單只接受台股代號（如 2330、0050）。`
+      : `「${input}」無法加入：庫存清單只接受台股代號（如 2330、0050）；美股、指數、台指期（WTX&）請加到自選類分頁。`;
+  }
+  return isSupportedSymbolFormat(input)
+    ? `查無代號 ${input}，未加入。目前支援台股代號（如 2330）、美股 ticker（如 NVDA）、指數代號（如 ^TWII、^GSPC）與台指期近月（WTX&、TX、台指期）。`
+    : `不支援的代號格式「${input}」，未加入。目前支援台股代號（如 2330）、美股 ticker（如 NVDA）、指數代號（如 ^TWII、^GSPC）與台指期近月（WTX&、TX、台指期）。`;
+}
 async function resolveInput(raw: string, signal: AbortSignal): Promise<ResolvedSymbol | null> {
-  const input = raw.trim().toUpperCase();
+  const input = normalizeSymbolInput(raw);
   if (!input) return null;
+
+  // 台指期近月（WTX&/TX/台指期…）：鉅亨報價驗證，查不到不存。
+  // 放在美股 ticker 之前，TX/TXF 與美股同名代號以台指期優先。
+  if (isTxAlias(input)) {
+    const payload = await fetchTxQuote(undefined, signal).catch(() => null);
+    if (!payload) return null;
+    return {
+      symbol: TX_SYMBOL,
+      code: "TXF",
+      name: "台指期近月",
+      payload,
+      isTwStock: false,
+    };
+  }
 
   // 指數
   if (input.startsWith("^")) {
@@ -1617,6 +2354,10 @@ function industryFor(
   instrumentType: string,
   map: IndustryCachePayload,
 ): IndustryOut {
+  // 台指期沒有產業分類，不掛 ETF／其他徽章。
+  if (isTxSymbol(item.symbol) || instrumentType === "FUTURE") {
+    return { code: null, name: null };
+  }
   const isTw = item.symbol.endsWith(".TW") || item.symbol.endsWith(".TWO");
   if (!isTw || instrumentType === "INDEX" || instrumentType === "ETF") {
     return { code: "ETF", name: "ETF／其他" };
@@ -1656,26 +2397,36 @@ const quoteSchema = z.object({
   // 顯示「X 秒前更新」的新鮮度標示用。
   fetchedAt: z.string(),
   fromCache: z.boolean(),
-  // 報價來源：mis=證交所 MIS、yahoo=Yahoo Finance、tpex=櫃買中心。
-  source: z.enum(["mis", "yahoo", "tpex"]).nullable(),
+  // 報價來源：mis=證交所 MIS、yahoo=Yahoo Finance、tpex=櫃買中心、
+  // cnyes=鉅亨網（台指期）。
+  source: z.enum(["mis", "yahoo", "tpex", "cnyes"]).nullable(),
   // 盤前試撮價（尚無正式成交時才有值，僅標示用）。
   trialPrice: z.number().nullable(),
+  // 台指期近月合約月份 yyyyMM（顯示「TX 202612」）；其他商品 null。
+  contractMonth: z.string().nullable(),
   // 近 30 個交易日收盤（排序「近30天漲跌%」用；清單小線圖已改分時）。
   spark: z.array(z.number()),
-  // 當日分時線：state=today 今日走勢、preopen 開盤日未開盤（空線，
-  // 不顯示上次收盤日）、last 非開盤日顯示最近交易日（date 標示）、
-  // none 無資料。points 是 [時段進度 0..1, 價格]，x 以全時段為尺，
-  // 線隨時間往右延伸；基準線用 prevClose。
+  // 當日分時線（以各市場自己的時區/時段判定）：state=today 盤中
+  // 今日走勢、preopen 開盤日未開盤（空線，不顯示上次收盤日；
+  // 美股台北下午、今晚才開盤即屬此）、last 收盤後/週末顯示最近
+  // 交易日（date 標示）、none 無資料。points 是 [時段進度 0..1,
+  // 價格]，x 以全時段為尺，線隨時間往右延伸；基準線用 prevClose。
   intraday: z.object({
     state: z.enum(["today", "preopen", "last", "none"]),
     date: z.string().nullable(),
     points: z.array(z.tuple([z.number(), z.number()])),
+    // 台指期盤別標示（日盤/夜盤）與盤別起訖（距盤別起始日 00:00 的
+    // 分鐘數，夜盤 endMin 超過 1440 表示跨午夜），詳情圖時間軸用；
+    // 股票/指數為 null。
+    sessionLabel: z.string().nullable(),
+    startMin: z.number().nullable(),
+    endMin: z.number().nullable(),
   }),
   bars: z.array(barSchema),
 });
 
 // 清單/詳情表頭用的精簡報價：不帶 K 線 bars（每檔 60 餘根是清單
-// 回應的大宗，多檔時約 130KB；K 線與近 20 日改由 getStockBars 在
+// 回應的大宗，多檔時約百餘 KB；K 線與近 20 日改由 getStockBars 在
 // 切到該分頁時才撈）。spark（近30天收盤）保留給排序。
 const listQuoteSchema = quoteSchema.omit({ bars: true });
 
@@ -1740,20 +2491,34 @@ type DetailOut = z.infer<typeof detailSchema>;
 function normalizePayload(p: QuotePayload): QuotePayload {
   return {
     ...p,
-    currency: p.currency ?? (p.symbol.endsWith(".TW") || p.symbol.endsWith(".TWO") ? "TWD" : "USD"),
-    instrumentType: p.instrumentType ?? (p.symbol.startsWith("^") ? "INDEX" : "EQUITY"),
+    currency:
+      p.currency ??
+      (p.symbol.endsWith(".TW") || p.symbol.endsWith(".TWO") || isTxSymbol(p.symbol)
+        ? "TWD"
+        : "USD"),
+    instrumentType:
+      p.instrumentType ??
+      (isTxSymbol(p.symbol) ? "FUTURE" : p.symbol.startsWith("^") ? "INDEX" : "EQUITY"),
   };
 }
 
 /**
- * 分時顯示狀態判定（讀取時現算，不存 DB）：
- * - 開盤日未開盤（平日、開盤前）：preopen 空線，絕不顯示上次收盤日。
- * - 今日已有分時點：today。
- * - 平日已開盤但尚無今日點（剛開盤未成交/假日/來源延遲）：today
+ * 分時顯示狀態判定（讀取時現算，不存 DB；一律以該市場自己的
+ * 時區與交易時段判斷——台股台北 09:00–13:30、美股紐約
+ * 09:30–16:00 含夏令時間，所以台北下午美股今晚才開盤時，
+ * 紐約是當天凌晨、屬開盤前）：
+ * - 開盤日未開盤（市場當地平日、開盤前）：preopen 空線＋
+ *   「未開盤」，絕不顯示上次收盤日的線；此判定優先於既有
+ *   分時資料，昨晚美股那盤的線在台北下午不會出現。
+ * - 盤中今日已有分時點：today，線隨時間往右長。
+ * - 盤中尚無今日點（剛開盤未成交/假日/來源延遲）：today
  *   空線（只有基準線），不拿上一交易日充數。
- * - 週末：last，顯示最近交易日全日線並標日期。
+ * - 收盤後（市場當地時間已過收盤）與週末：last，顯示最近
+ *   交易日全日線並標日期（美股即台北清晨收盤後、上午看到的
+ *   昨晚那盤，標的是紐約交易日日期）。
  */
 function intradayOut(payload: QuotePayload): QuoteOut["intraday"] {
+  if (isTxSymbol(payload.symbol)) return txIntradayOut(payload);
   const session = sessionFor(payload.symbol);
   const now = tzParts(Date.now(), session.timeZone);
   const series = payload.intraday;
@@ -1787,19 +2552,104 @@ function intradayOut(payload: QuotePayload): QuoteOut["intraday"] {
     }
     return pts;
   };
-  if (series && series.date === now.date && series.points.length > 0) {
-    return { state: "today", date: series.date, points: toPoints(series) };
-  }
+  // 開盤前優先：市場當地平日未到開盤時刻一律空線，即使快照裡
+  // 留著上一交易日（美股昨晚那盤）的分時也不顯示。
+  const noSession = { sessionLabel: null, startMin: null, endMin: null };
   if (isWeekday && now.minutes < session.openMin) {
-    return { state: "preopen", date: now.date, points: [] };
+    return { state: "preopen", date: now.date, points: [], ...noSession };
   }
-  if (isWeekday) {
-    return { state: "today", date: now.date, points: [] };
+  const inSession = isWeekday && now.minutes <= session.closeMin;
+  if (series && series.date === now.date && series.points.length > 0) {
+    // 盤中是今日走勢；收盤後同一條線改標最近交易日＋日期，
+    // 讓台北上午看美股昨晚那盤時知道是哪一天的。
+    return {
+      state: inSession ? "today" : "last",
+      date: series.date,
+      points: toPoints(series),
+      ...noSession,
+    };
   }
+  if (inSession) {
+    return { state: "today", date: now.date, points: [], ...noSession };
+  }
+  // 收盤後/週末尚無今日線（假日、今日未成交）：顯示最近交易日
+  // 並標日期，不假裝是今日。
   if (series && series.points.length > 0) {
-    return { state: "last", date: series.date, points: toPoints(series) };
+    return { state: "last", date: series.date, points: toPoints(series), ...noSession };
   }
-  return { state: "none", date: null, points: [] };
+  return { state: "none", date: null, points: [], ...noSession };
+}
+
+/**
+ * 台指期分時顯示判定（讀取時現算）：盤別分開顯示，不把日盤與夜盤
+ * 接成一條。進行中的盤（且報價屬於這一盤）顯示當盤走勢並標
+ * 日盤/夜盤；盤與盤之間、週末、假日顯示最近一盤並標日期＋盤別，
+ * 不清空；完全沒有分時資料才顯示未開盤空線。x 以該盤全時段為尺
+ * （日盤 08:45–13:45、夜盤 15:00–次日 05:00 跨午夜）。
+ */
+function txIntradayOut(payload: QuotePayload): QuoteOut["intraday"] {
+  const nowMs = Date.now();
+  const series = payload.intraday;
+  const sessionFields = (s: FuturesSession) => {
+    const midnight = zonedEpochMs(s.startDate, 0, "Asia/Taipei");
+    return {
+      sessionLabel: s.label,
+      startMin: Math.round((s.startEpoch - midnight) / 60_000),
+      endMin: Math.round((s.endEpoch - midnight) / 60_000),
+    };
+  };
+  if (series?.startEpoch != null && series.endEpoch != null && series.points.length > 0) {
+    const start = series.startEpoch;
+    const span = series.endEpoch - start;
+    const xOf = (ts: number) => Math.min(1, Math.max(0, (ts - start) / span));
+    let pts = series.points.map(([ts, price]) => [xOf(ts), price] as [number, number]);
+    const current = futuresSessionAt(nowMs);
+    const isCurrent = current != null && current.startEpoch === start;
+    // 盤中線尾跟上現價：最後一點落後超過 30 秒時補目前時刻的現價點。
+    const lastTs = series.points[series.points.length - 1]?.[0] ?? 0;
+    if (isCurrent && nowMs - lastTs > 30_000) {
+      pts = [...pts, [xOf(nowMs), payload.price]];
+    }
+    if (pts.length > 160) {
+      const stride = Math.ceil(pts.length / 160);
+      const sampled = pts.filter((_, i) => i % stride === 0);
+      const last = pts[pts.length - 1];
+      if (last && sampled[sampled.length - 1] !== last) sampled.push(last);
+      pts = sampled;
+    }
+    const sessionLike: FuturesSession = {
+      kind: series.sessionLabel === "夜盤" ? "night" : "day",
+      label: series.sessionLabel ?? "日盤",
+      startDate: series.date,
+      tradingDate: series.date,
+      startEpoch: start,
+      endEpoch: series.endEpoch,
+    };
+    return {
+      state: isCurrent ? "today" : "last",
+      date: series.date,
+      points: pts,
+      ...sessionFields(sessionLike),
+    };
+  }
+  // 尚無分時資料：未開盤空線，標示目前/下一盤的盤別與時段。
+  const upcoming = futuresSessionAt(nowMs) ?? nextFuturesSession(nowMs);
+  if (upcoming) {
+    return {
+      state: "preopen",
+      date: upcoming.startDate,
+      points: [],
+      ...sessionFields(upcoming),
+    };
+  }
+  return {
+    state: "none",
+    date: null,
+    points: [],
+    sessionLabel: null,
+    startMin: null,
+    endMin: null,
+  };
 }
 
 function toQuoteOut(
@@ -1818,6 +2668,7 @@ function toQuoteOut(
     fromCache,
     source: payload.source ?? null,
     trialPrice: payload.trialPrice ?? null,
+    contractMonth: payload.contractMonth ?? null,
     spark: payload.bars
       .slice(-30)
       .map((b) => b.close)
@@ -1916,7 +2767,8 @@ function toItemOut(
 ): ItemOut {
   const isHoldings = tab.kind === "holdings";
   const instrumentType =
-    snap?.payload.instrumentType ?? (item.symbol.startsWith("^") ? "INDEX" : "EQUITY");
+    snap?.payload.instrumentType ??
+    (isTxSymbol(item.symbol) ? "FUTURE" : item.symbol.startsWith("^") ? "INDEX" : "EQUITY");
   return {
     id: item.id,
     tabId: item.tabId,
@@ -1925,7 +2777,7 @@ function toItemOut(
     name: item.name,
     shares: isHoldings ? item.shares : null,
     costPrice: isHoldings ? item.costPrice : null,
-    currency: snap?.payload.currency ?? (item.symbol.endsWith(".TW") || item.symbol.endsWith(".TWO") || item.symbol === "^TWII" || item.symbol === "^TWOII" || item.symbol === "^TFNI" ? "TWD" : "USD"),
+    currency: snap?.payload.currency ?? (item.symbol.endsWith(".TW") || item.symbol.endsWith(".TWO") || isTxSymbol(item.symbol) || item.symbol === "^TWII" || item.symbol === "^TWOII" || item.symbol === "^TFNI" ? "TWD" : "USD"),
     instrumentType,
     industry: industryFor(item, instrumentType, industryMap),
     quote: snap
@@ -1965,10 +2817,6 @@ async function loadTabItemsOut(
     stale,
     missing,
   };
-}
-
-async function itemsOut(ctx: Ctx, tab: TabRow): Promise<ItemOut[]> {
-  return (await loadTabItemsOut(ctx, tab)).items;
 }
 
 // 逐檔抓取失敗退避：MIS 故障走 Yahoo 備援時若 Yahoo 也失敗，快照
@@ -2983,7 +3831,7 @@ export const Actions = {
 
   refreshTabQuotes: defineAction({
     description:
-      "重新抓取某分頁股票的最新報價。force=true（預設，下拉刷新）全部重抓；force=false（盤中每 5 秒自動更新）只抓已過期的檔（台股盤中門檻 4 秒、美股與非盤中 60 秒，失敗退避中的檔跳過）。",
+      "重新抓取某分頁股票的最新報價。force=true（預設，下拉刷新）全部重抓；force=false（盤中每 5 秒自動更新）只抓已過期的檔（台股/台指期盤中門檻 4 秒、美股與非盤中 60 秒，失敗退避中的檔跳過）。",
     request: z.object({ tabId: z.number().int(), force: z.boolean().optional() }),
     response: z.object({
       items: z.array(itemRowSchema),
@@ -3158,7 +4006,7 @@ export const Actions = {
 
   refreshStockQuote: defineAction({
     description:
-      "重新抓取單一分頁項目的最新報價（詳情頁背景更新用）。force=false 只在快照過期時抓（台股盤中門檻 4 秒、其餘 60 秒）；預設強制抓。",
+      "重新抓取單一分頁項目的最新報價（詳情頁背景更新用）。force=false 只在快照過期時抓（台股/台指期盤中門檻 4 秒、其餘 60 秒）；預設強制抓。",
     request: z.object({ itemId: z.number().int(), force: z.boolean().optional() }),
     response: okResponse,
     async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
@@ -3203,7 +4051,8 @@ export const Actions = {
         bars: snap?.payload.bars ?? [],
         currency: snap?.payload.currency ?? "TWD",
         instrumentType:
-          snap?.payload.instrumentType ?? (item.symbol.startsWith("^") ? "INDEX" : "EQUITY"),
+          snap?.payload.instrumentType ??
+          (isTxSymbol(item.symbol) ? "FUTURE" : item.symbol.startsWith("^") ? "INDEX" : "EQUITY"),
         stale: !snap || snap.fetchedAt.getTime() < Date.now() - 60_000,
       };
     },
@@ -3241,7 +4090,7 @@ export const Actions = {
   }),
 
   addStock: defineAction({
-    description: "把台股代號、美股 ticker 或指數代號加入指定分頁；向 Yahoo 驗證，查不到不儲存，同分頁重複會擋下。",
+    description: "把台股代號、美股 ticker、指數代號或台指期近月（WTX&、TX、台指期）加入指定分頁；向來源驗證，查不到不儲存，同分頁重複會擋下。台指期只能加自選類分頁，庫存清單只接受台股持股。",
     request: z.object({
       tabId: z.number().int(),
       code: z.string().trim().min(1).max(15),
@@ -3256,6 +4105,11 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       const [tab] = await db.select().from(schema.tabs).where(eq(schema.tabs.id, args.tabId)).limit(1);
       if (!tab) throw new Error("找不到這個分頁");
+      if (tab.kind === "news") throw new Error("新聞分頁不能加入股票");
+      // 台指期不進庫存損益：加入前先擋下，不浪費報價驗證。
+      if (tab.kind === "holdings" && isTxAlias(normalizeSymbolInput(args.code))) {
+        throw new Error(addStockFailureMessage(args.code, tab.kind));
+      }
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 45_000);
       let resolved: ResolvedSymbol | null = null;
@@ -3264,10 +4118,9 @@ export const Actions = {
       } finally {
         clearTimeout(timer);
       }
-      if (!resolved) throw new Error(`查無代號 ${args.code.trim().toUpperCase()}，未加入清單`);
-      if (tab.kind === "news") throw new Error("新聞分頁不能加入股票");
+      if (!resolved) throw new Error(addStockFailureMessage(args.code, tab.kind));
       if (tab.kind === "holdings" && !resolved.isTwStock) {
-        throw new Error("庫存清單只接受台股代號；美股與指數請加到自選類分頁");
+        throw new Error("庫存清單只接受台股代號；美股、指數與台指期請加到自選類分頁");
       }
       const items = await loadItems(db, tab.id);
       const existing = items.find((i) => i.symbol === resolved.symbol);
@@ -3574,7 +4427,7 @@ export const Actions = {
 
   accumulateIntraday: defineAction({
     description:
-      "盤中定時累積分時線：台股/美股交易時段內每 5 分鐘由排程呼叫，刷新所有分頁股票報價並累積當日分時點（沒開 app 也能從開盤累積，盤中開啟即有完整今日線）；非交易時段只修復分時有缺口的股票（Yahoo 分時補齊，收盤後把當日缺段補滿），無缺口直接略過。",
+      "盤中定時累積分時線：台股/美股/台指期（日盤與夜盤）交易時段內每 5 分鐘由排程呼叫，刷新所有分頁股票報價並累積當日分時點（沒開 app 也能從開盤累積，盤中開啟即有完整今日線）；非交易時段只修復分時有缺口的股票（Yahoo/鉅亨分時補齊，收盤後把當日缺段補滿），無缺口直接略過。",
     request: z.object({}),
     response: z.object({ ok: z.literal(true), refreshed: z.number() }),
     async handler(ctx): Promise<{ ok: true; refreshed: number }> {
@@ -3605,8 +4458,13 @@ export const Actions = {
       // 交易時段內的市場：整批刷新累積；非交易時段的市場：只挑
       // 分時有缺口且補齊節流已到的檔修復（收盤後/週末把缺段補滿，
       // 無缺口不打任何外部請求）。
+      const txActive = futuresSessionAt(nowMs) != null;
       const activeItems = allItems.filter((item) =>
-        sessionFor(item.symbol) === TW_SESSION ? twActive : usActive,
+        isTxSymbol(item.symbol)
+          ? txActive
+          : sessionFor(item.symbol) === TW_SESSION
+            ? twActive
+            : usActive,
       );
       const inactiveItems = allItems.filter(
         (item) => !activeItems.includes(item),
@@ -3626,7 +4484,9 @@ export const Actions = {
           return parts.minutes >= session.openMin && parts.minutes <= session.closeMin + 240;
         };
         const candidates = inactiveItems.filter((item) =>
-          inRepairWindow(sessionFor(item.symbol)),
+          // 台指期盤與盤之間都可修復最近一盤的缺口（intradayBackfillDue
+          // 內有 10 分鐘節流，不會反覆打鉅亨）。
+          isTxSymbol(item.symbol) ? true : inRepairWindow(sessionFor(item.symbol)),
         );
         if (candidates.length > 0) {
           const { quotes } = await loadSnapshots(db, {

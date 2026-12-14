@@ -51,7 +51,14 @@ function ModalShell({
 
   return (
     <div
-      className="fixed inset-x-0 top-0 z-50 flex items-end justify-center bg-black/60 sm:items-center sm:p-4"
+      // 淨空由 theme.css 的 .modal-overlay 統一處理：覆蓋層先扣掉宿主
+      // 底欄（--bottom-padding / safe-area，手機上至少留 84px 保底，
+      // 涵蓋 iPhone 底欄＋home indicator）與頂欄，面板整體浮在淨空區
+      // 上方。之前面板貼齊視窗底部、只靠內部 paddingBottom 保護按鈕，
+      // 面板下緣延伸到底欄下方被截斷，淨空變數少報一段按鈕也跟著被吃。
+      // 鍵盤開著時覆蓋層已縮到鍵盤上方，不再需要底欄那段淨空。
+      className="modal-overlay fixed inset-x-0 top-0 z-50 flex items-end justify-center bg-black/60 sm:items-center"
+      data-keyboard-open={keyboardOpen || undefined}
       style={
         viewport
           ? { height: viewport.height, transform: `translateY(${viewport.offsetTop}px)` }
@@ -63,18 +70,10 @@ function ModalShell({
       onClick={onClose}
     >
       <div
-        // 底部內距 = 20px 基本內距 + 宿主底欄高度。之前用 pb-safe 會把
-        // p-5 的底部內距整個覆蓋成 env(safe-area-inset-bottom)，不含 Muse
-        // 底欄的 --bottom-padding，抽屜底部的按鈕就被底欄裁掉。鍵盤開著時
-        // 抽屜已抬到鍵盤上方，不再需要底欄那段。max-h-full + 內部捲動讓
-        // 內容再高（分頁多、圖片預覽）也捲得到最後一列。
-        style={{
-          paddingBottom: keyboardOpen
-            ? "1.25rem"
-            : "calc(1.25rem + max(var(--bottom-padding, 0px), var(--twsa-safe-area-inset-bottom, 0px)))",
-        }}
+        // max-h-full（覆蓋層扣掉淨空後的高度）+ 內部捲動，內容再高
+        // （分頁多、圖片預覽、矮螢幕）也捲得到最後一列按鈕。
         data-modal-sheet
-        className="max-h-full w-full max-w-md overflow-y-auto overscroll-contain rounded-t-2xl bg-[var(--surface)] p-5 text-[var(--text)] shadow-xl sm:rounded-2xl"
+        className="max-h-full w-full max-w-md overflow-y-auto overscroll-contain rounded-2xl bg-[var(--surface)] p-5 text-[var(--text)] shadow-xl"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="mb-4 flex items-center justify-between">

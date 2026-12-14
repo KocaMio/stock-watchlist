@@ -91,6 +91,39 @@ html[data-hatch-view="widget"][data-hatch-color-scheme="dark"] {
   --warn: #f5a623;
 }
 
+/* 所有 bottom sheet / 操作 panel 共用的覆蓋層淨空（dialogs.tsx 的
+   ModalShell）：面板整體浮在宿主底欄上方，不再貼齊視窗底部延伸到
+   底欄下方。底部淨空取 --bottom-padding（宿主底欄高度）與 safe-area
+   inset 的較大者，手機寬度至少 84px 保底（iPhone Muse 底欄約
+   49px + home indicator 34px），變數沒報或少報時面板也不被截斷；
+   頂部扣掉宿主頂欄 / 瀏海 inset，矮螢幕時面板改內部捲動。
+   鍵盤開著時覆蓋層已縮到鍵盤上方，只留基本邊距。 */
+.modal-overlay {
+  padding-top: calc(12px + max(var(--header-height, 0px), var(--twsa-safe-area-inset-top, 0px)));
+  padding-inline: 12px;
+  padding-bottom: calc(
+    12px +
+      max(
+        84px,
+        var(--bottom-padding, 0px),
+        var(--twsa-safe-area-inset-bottom, 0px),
+        env(safe-area-inset-bottom, 0px)
+      )
+  );
+}
+
+.modal-overlay[data-keyboard-open="true"] {
+  padding-top: 12px;
+  padding-bottom: 12px;
+}
+
+/* 桌面沒有宿主底欄，面板置中、只留基本邊距。 */
+@media (min-width: 640px) {
+  .modal-overlay {
+    padding: 16px;
+  }
+}
+
 /* 下拉刷新由 PullToRefresh 處理，擋下瀏覽器原生 overscroll/下拉重載。 */
 html, body {
   overscroll-behavior-y: contain;

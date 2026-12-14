@@ -2326,7 +2326,7 @@ export function Terrain3D({
       seen.add(item.id);
       const pos = positions[index] ?? { x: 0, z: 0 };
       const ratio = maxWeight > 0 ? item.weight / maxWeight : 0;
-      // 載具大小隨市值權重。
+      // 載具大小隨市值權重：權重最大者最大。
       const scaleBase = 0.72 + 0.62 * Math.sqrt(ratio);
       const kind = kindFor(item.changePct);
       const pct = Math.abs(item.changePct ?? 0);

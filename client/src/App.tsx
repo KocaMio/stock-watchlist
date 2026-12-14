@@ -32,8 +32,9 @@ computePnl,
 fmtInt,
 fmtPct,
 fmtPrice,
+fmtQuoteChange,
+fmtQuotePrice,
 fmtQuoteTime,
-fmtSigned,
 fmtSignedInt,
 quoteSourceLabel,
 trendClass,
@@ -794,7 +795,7 @@ function Overview({
           <p className="py-10 text-center text-[var(--dim)]">
             {isHoldings
               ? "清單是空的。用上方欄位輸入台股代號加入第一支股票。"
-              : "這個分頁還沒有股票。輸入台股代號（如 2330、0050）或美股 ticker（如 NVDA、AAPL）加入。"}
+              : "這個分頁還沒有股票。輸入台股代號（如 2330、0050）、美股 ticker（如 NVDA）、指數代號（如 ^TWII）或台指期（WTX&、TX）加入。"}
           </p>
         )}
 
@@ -1069,7 +1070,7 @@ function AddStockBar({ tab }: { tab: TabInfo }) {
           const value = code.trim();
           if (!value) {
             setNoticeIsError(true);
-            setNotice(isHoldings ? "請先輸入台股代號" : "請先輸入台股代號或美股 ticker");
+            setNotice(isHoldings ? "請先輸入台股代號" : "請先輸入台股代號、美股 ticker 或指數代號");
             return;
           }
           add.mutate(value);
@@ -1081,7 +1082,7 @@ function AddStockBar({ tab }: { tab: TabInfo }) {
           {...FIELDS.addStock.code}
           aria-label="股票代號"
           className="min-w-0 flex-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2 font-mono text-base outline-none focus:border-[var(--accent)]"
-          placeholder={isHoldings ? "輸入台股代號，例如 2330" : "台股代號或美股 ticker，例如 2330 / NVDA"}
+          placeholder={isHoldings ? "輸入台股代號，例如 2330" : "例如 2330 / NVDA / ^TWII / WTX&"}
           autoComplete="off"
           autoCapitalize="characters"
           value={code}
@@ -1397,6 +1398,7 @@ function StockCard({
               <>
                 {fmtQuoteTime(quote.quoteTime)}
                 {quoteSourceLabel(quote.source) && <> · {quoteSourceLabel(quote.source)}</>}
+                {quote.contractMonth && <> · TX {quote.contractMonth}</>}
                 {quote.trialPrice != null && (
                   <span className="text-[var(--warn)]"> · 試撮 {fmtPrice(quote.trialPrice)}</span>
                 )}
@@ -1432,13 +1434,13 @@ function StockCard({
             </div>
             <div className="w-[112px] shrink-0 text-right sm:w-[128px]">
               <div className={`whitespace-nowrap font-mono text-lg font-bold leading-tight sm:text-xl ${trendClass(quote.change)}`}>
-                {fmtPrice(quote.price)}
+                {fmtQuotePrice(quote.price, stock.instrumentType)}
                 <span className="ml-1 align-middle text-[10px] font-normal text-[var(--dim)]">
                   {unitLabel(stock.currency, stock.instrumentType)}
                 </span>
               </div>
               <div className={`font-mono text-xs ${trendClass(quote.change)}`}>
-                {fmtSigned(quote.change)} {fmtPct(quote.changePct)}
+                {fmtQuoteChange(quote.change, stock.instrumentType)} {fmtPct(quote.changePct)}
               </div>
             </div>
           </>

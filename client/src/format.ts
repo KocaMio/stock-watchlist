@@ -46,9 +46,25 @@ export function fmtPct(n: number | null | undefined): string {
   return `${sign}${n.toFixed(2)}%`;
 }
 
-/** 價格單位標示：指數為「點」，其餘標幣別（TWD / USD）。 */
+/** 價格單位標示：指數與台指期為「點」，其餘標幣別（TWD / USD）。 */
 export function unitLabel(currency: string, instrumentType: string): string {
-  return instrumentType === "INDEX" ? "點" : currency;
+  return instrumentType === "INDEX" || instrumentType === "FUTURE" ? "點" : currency;
+}
+
+/** 報價價格格式：台指期是整數點位（37,482），其餘兩位小數。 */
+export function fmtQuotePrice(
+  n: number | null | undefined,
+  instrumentType: string,
+): string {
+  return instrumentType === "FUTURE" ? fmtInt(n) : fmtPrice(n);
+}
+
+/** 報價漲跌格式：台指期整數點（+378），其餘兩位小數。 */
+export function fmtQuoteChange(
+  n: number | null | undefined,
+  instrumentType: string,
+): string {
+  return instrumentType === "FUTURE" ? fmtSignedInt(n) : fmtSigned(n);
 }
 
 /** 大數字（指數點位、52 週區間）：千分位、最多兩位小數。 */
@@ -73,13 +89,15 @@ const quoteTimeFmt = new Intl.DateTimeFormat("zh-TW", {
   hour12: false,
 });
 
-/** 報價來源標示：台股即時報價為證交所 MIS，備援/美股為 Yahoo。 */
+/** 報價來源標示：台股即時報價為證交所 MIS，備援/美股為 Yahoo，
+ * 台指期為鉅亨網。 */
 export function quoteSourceLabel(
-  source: "mis" | "yahoo" | "tpex" | null | undefined,
+  source: "mis" | "yahoo" | "tpex" | "cnyes" | null | undefined,
 ): string | null {
   if (source === "mis") return "證交所 MIS";
   if (source === "yahoo") return "Yahoo";
   if (source === "tpex") return "櫃買中心";
+  if (source === "cnyes") return "鉅亨網";
   return null;
 }
 
