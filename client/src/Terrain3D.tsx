@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -10,7 +11,6 @@ import {
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
-import { MeshoptDecoder } from "three/addons/libs/meshopt_decoder.module.js";
 import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
 import { clone as skeletonClone } from "three/addons/utils/SkeletonUtils.js";
 import shipSailboatUrl from "./assets/models/ship-sailboat.glb";
@@ -35,6 +35,7 @@ import satelliteUrl from "./assets/models/satellite.glb";
 import { IntradaySparkline } from "./charts";
 import {
 computePnl,
+dayPaletteAt,
 fmtInt,
 fmtPct,
 fmtPrice,
@@ -45,11 +46,13 @@ seaAirColorAt,
 trendClass,
 unitLabel,
 verticalRangeFor,
+type DayPalette,
 type StockRow,
 type VerticalRange,
 } from "./format";
 
-// 3D 持股全景（海空剖面）：海平面是基準面，漲跌幅決定高度/深度
+// 3D 全景（海空剖面；每個股票分頁都能切換、各分頁記住模式，
+// 新聞分頁除外）：海平面是基準面，漲跌幅決定高度/深度
 // （±10% 封頂，同一把尺）。上下空間動態縮放：以當日最大漲幅與
 // 最大跌幅為上下限再加一點留白，不固定 ±10% 全距——全跌日時海面
 // 以上只留一小條天空、全漲時水下只留一小條，海平面位置隨範圍浮動，
@@ -83,12 +86,24 @@ type VerticalRange,
 // vinish.dev 的半寫實現成 3D 模型（CC BY 4.0，來源與授權見
 // assets/models/LICENSES.md，全景角落有署名小字；2026-12-14
 // 覺得先前 CC0 low-poly 跟程序化差不多，換寫實風試試，裝飾同日
-// 晚間跟著換）。模型經 gltf-transform 最佳化（meshopt 壓縮、貼圖
-// 縮小、裝飾減面、只留需要的動畫片段），非同步載入、載入前與
-// 載入失敗時用程序化版本墊著不白屏（海龜墊程序化海龜、魚/鳥/
-// 燈塔等墊程序化裝飾）。裝飾不投射陰影、共用幾何與材質，
-// 數量小而多但效能可控；雲朵維持 sprite（同系列只有圖示/講台
-// 造型的雲，不適合場景）。
+// 晚間跟著換）。模型經 gltf-transform 最佳化（貼圖縮小、裝飾
+// 減面、只留需要的動畫片段、量化），非同步載入、載入前與載入
+// 失敗時用程序化版本墊著不白屏（海龜墊程序化海龜、魚/鳥/燈塔
+// 等墊程序化裝飾）。注意模型刻意不用 meshopt 壓縮：解碼器是
+// WebAssembly，Chrome 在 CSP（無 wasm-unsafe-eval）下會擋掉、
+// 全部模型靜默退回程序化版（WebKit 不擋 WASM，所以手機與
+// Muse app 正常、桌面 Chrome 不正常，2026-12-14 查明後把
+// GLB 離線解壓成普通量化 GLB，總量約 2.7MB→4.7MB）。裝飾不
+// 投射陰影、共用幾何與材質，數量小而多但效能可控；雲朵維持
+// sprite（同系列只有圖示/講台造型的雲，不適合場景）。
+//
+// 場景依裝置本地時間有早中晚變化（format.ts dayPaletteAt）：
+// 清晨日出暖色低角度光＋粉橙天空、白天明亮藍天、黃昏夕陽
+// 橙紅＋海面反光、夜晚深藍星空＋月亮、載具燈與水母發光更
+// 亮、水下更暗；關鍵幀之間依分鐘連續插值（天空/海水漸層、
+// 主光角度色溫、霧色、星星/雲/光束、海面反光），每分鐘更新
+// 一次。漲跌高度的尺不變，刻度與標籤自帶深色描邊/底色，
+// 各時段都讀得清楚；左上小牌顯示目前時段與本地時間。
 //
 // 報價定時更新時載具平滑升降到新高度/深度，跨分級門檻時新舊
 // 載具縮放變換（不閃爍），動態範圍也平滑過渡，標籤數字同步更新；
@@ -98,8 +113,10 @@ type VerticalRange,
 // 底部資訊卡），鏡頭平滑拉近聚焦該檔（保持方向、仍可拖曳旋轉），
 // 場景高度同時收一點讓資訊卡不擋載具；資訊卡顯示即時價格、
 // 今日漲跌金額與%、當日分時小圖（昨收虛線基準）、今日高低點、
-// 對今日組合的百分比影響、近 30 天漲跌%
-// （損益金額僅「顯示損益」開啟時），
+// 近 30 天漲跌%（對今日組合影響與損益金額僅庫存分頁，損益
+// 還要「顯示損益」開啟；指數/期貨單位「點」、美股 USD，
+// 台指期標合約月份）。非庫存分頁載具大小均一、依漲跌幅微調，
+// 波動大者靠中央；名稱列順序維持該分頁清單順序。
 // 報價更新時同步刷新。再點一次或點資訊卡的股票名稱進詳情頁；
 // 畫面右上「全景」按鈕取消選擇並平滑拉回全景視角。選取任何一檔
 // （點載具、名稱列、上一檔/下一檔）時頁面自動平滑捲到名稱 chips
@@ -112,7 +129,15 @@ type VerticalRange,
 // touch-callout none、canvas touch-action none），拖曳/長按不反白、
 // 不跳選取選單；其他頁面選取不受影響。拖曳旋轉、雙指（或滾輪）
 // 縮放，初始鏡頭同時看到海面上下。元件只在 3D 模式掛載，離開時
-// 釋放 WebGL 資源；報價更新（盤中每 5 秒）時載具以指數阻尼平滑
+// 完整釋放 WebGL 資源與 context（全 app 同時只允許一個 renderer，
+// 建立新的前先釋放殘留舊的，進出多次不耗盡 context 上限）；
+// 桌面預設保守模式啟動（pixelRatio 1、無陰影/MSAA、裝飾減半、
+// 跳過環境貼圖、模型限流延遲載入），穩定後逐步升級解析度；
+// context lost 或 FPS 持續過低時逐級降（輕量→保守→最簡）並
+// 重建場景恢復，出事的級記住 7 天；失敗畫面顯示階段診斷
+// （renderer/環境貼圖/場景/模型進度/首次 render/context lost
+// 時機與關鍵參數），手動重試再降一級、只作最後手段。
+// 報價更新（盤中每 5 秒）時載具以指數阻尼平滑
 // 就地升降/換級，不重建
 // 場景、不重置鏡頭。
 
@@ -361,6 +386,18 @@ interface SceneState {
   props: DecorProp[];
   stars: THREE.Points<THREE.BufferGeometry, THREE.PointsMaterial>;
   starHeightFracs: Float32Array;
+  hemi: THREE.HemisphereLight;
+  sun: THREE.DirectionalLight;
+  fill: THREE.DirectionalLight;
+  frontFill: THREE.DirectionalLight;
+  /** 太陽圓盤（清晨/白天/黃昏，位置與透明度依時段）。 */
+  sunSprite: THREE.Sprite;
+  /** 月亮（夜晚，左上高空）。 */
+  moonSprite: THREE.Sprite;
+  /** 燈塔燈光（夜間亮起、緩慢明暗）。 */
+  lighthouseLight: THREE.PointLight;
+  /** 目前套用的時段調色盤（本地時間，每分鐘更新）。 */
+  palette: DayPalette;
   /** 目前套用的動態垂直範圍（世界座標，過渡中為插值）。 */
   range: SceneRange;
   /** 動態範圍的目標值，新報價改變範圍時平滑過渡過去。 */
@@ -513,7 +550,7 @@ function makeCloudTexture(): THREE.CanvasTexture {
  * 海水漸層貼圖：依目前範圍的實際深度取色（淺跌時水底仍是透亮藍、
  * 深跌時才到近黑藍），貼圖上緣是海面、下緣是畫面底部。
  */
-function makeWaterTexture(bottomPct: number, dark: boolean): THREE.CanvasTexture {
+function makeWaterTexture(bottomPct: number, palette: DayPalette): THREE.CanvasTexture {
   const canvas = document.createElement("canvas");
   canvas.width = 64;
   canvas.height = 512;
@@ -525,7 +562,7 @@ function makeWaterTexture(bottomPct: number, dark: boolean): THREE.CanvasTexture
       if (pct < bottomPct) continue;
       grad.addColorStop(
         Math.min(1, Math.abs(pct) / depth),
-        seaAirColorAt(pct === 0 ? -0.001 : pct, dark),
+        seaAirColorAt(pct === 0 ? -0.001 : pct, palette),
       );
     }
     ctx.fillStyle = grad;
@@ -573,9 +610,13 @@ function makeTickTexture(label: string): THREE.CanvasTexture {
     ctx.moveTo(4, 44);
     ctx.lineTo(52, 44);
     ctx.stroke();
-    ctx.fillStyle = "rgba(255,255,255,0.95)";
-    ctx.shadowColor = "rgba(0,20,40,0.65)";
+    ctx.fillStyle = "rgba(255,255,255,0.97)";
+    ctx.shadowColor = "rgba(0,20,40,0.8)";
     ctx.shadowBlur = 6;
+    // 深色描邊：清晨/白天淺色天空下白色刻度字也讀得清楚。
+    ctx.strokeStyle = "rgba(6,24,44,0.75)";
+    ctx.lineWidth = 5;
+    ctx.strokeText(label, 64, 46);
     ctx.fillText(label, 64, 46);
   }
   const texture = new THREE.CanvasTexture(canvas);
@@ -2011,7 +2052,7 @@ function installDecorModel(state: SceneState, key: ModelKey): void {
 function applyVerticalRange(
   state: SceneState,
   range: SceneRange,
-  dark: boolean,
+  palette: DayPalette,
   rebuildTextures = true,
 ): void {
   state.range = range;
@@ -2021,7 +2062,7 @@ function applyVerticalRange(
   // 海水體：從海面往下到畫面底部，漸層依實際深度重新取色。
   // 範圍平滑過渡中每幀呼叫時不重建貼圖（到位後才重建一次）。
   if (rebuildTextures) {
-    const waterTexture = makeWaterTexture(range.bottom, dark);
+    const waterTexture = makeWaterTexture(range.bottom, palette);
     for (const mat of state.waterMats) {
       if (mat.map && mat.map !== waterTexture) mat.map.dispose();
       mat.map = waterTexture;
@@ -2073,6 +2114,7 @@ function applyVerticalRange(
           map: makeTickTexture(label),
           transparent: true,
           depthTest: false,
+          fog: false,
         }),
       );
       // sprite 長寬比與貼圖 220:88 一致，等比縮放不失真。
@@ -2100,11 +2142,22 @@ function applyVerticalRange(
           ? range.bottom <= -3
           : range.bottom <= -6.5;
   }
-  // 海鷗低空、雲中空、星星只在接近太空的高度。
+  // 海鷗低空（夜間休息不出來）、雲中空、星星只在接近太空的高度。
   for (const bird of state.birds) {
     bird.baseY = Math.max(0.65, bird.heightFrac * skyH);
-    bird.group.visible = range.top >= 0.9;
+    bird.group.visible = range.top >= 0.9 && state.palette.daylight > 0.22;
   }
+  // 太陽/月亮：位置跟著目前天空高度（清晨/黃昏貼近海平面、
+  // 白天高掛、月亮在左上高空），透明度由 applyDayPhase 管；
+  // 天空太矮（全跌日只剩一條）就不出現，免得戳出畫面。
+  state.sunSprite.position.set(
+    state.palette.sunDiscX,
+    Math.max(0.35, state.palette.sunDiscHeightFrac * skyH),
+    -15,
+  );
+  state.sunSprite.visible = range.top >= 0.6;
+  state.moonSprite.position.set(-11.5, Math.max(1.2, 0.72 * skyH), -15);
+  state.moonSprite.visible = range.top >= 1.6;
   // 場景道具：浮標永遠在海面兩角；燈塔天空夠高才出現且高度
   // 跟著天空縮放（全跌日時不戳出畫面）；環行星/衛星只在
   // 接近太空的高度出現，位置按天空比例。
@@ -2142,6 +2195,137 @@ function applyVerticalRange(
     ray.position.y = -waterDepth * 0.44;
     ray.visible = range.bottom <= -2.5;
   }
+}
+
+/** 太陽圓盤貼圖：亮核＋暖色光暈（顏色由 sprite material tint）。 */
+function makeSunTexture(): THREE.CanvasTexture {
+  const canvas = document.createElement("canvas");
+  canvas.width = 256;
+  canvas.height = 256;
+  const ctx = canvas.getContext("2d");
+  if (ctx) {
+    const grad = ctx.createRadialGradient(128, 128, 0, 128, 128, 128);
+    grad.addColorStop(0, "rgba(255,255,255,1)");
+    grad.addColorStop(0.18, "rgba(255,246,220,0.95)");
+    grad.addColorStop(0.34, "rgba(255,220,170,0.45)");
+    grad.addColorStop(1, "rgba(255,200,140,0)");
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, 256, 256);
+  }
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  return texture;
+}
+
+/** 月亮貼圖：淡黃圓盤＋幾處暗斑＋柔光暈。 */
+function makeMoonTexture(): THREE.CanvasTexture {
+  const canvas = document.createElement("canvas");
+  canvas.width = 256;
+  canvas.height = 256;
+  const ctx = canvas.getContext("2d");
+  if (ctx) {
+    const glow = ctx.createRadialGradient(128, 128, 40, 128, 128, 128);
+    glow.addColorStop(0, "rgba(220,232,255,0.35)");
+    glow.addColorStop(1, "rgba(220,232,255,0)");
+    ctx.fillStyle = glow;
+    ctx.fillRect(0, 0, 256, 256);
+    ctx.beginPath();
+    ctx.arc(128, 128, 52, 0, Math.PI * 2);
+    ctx.fillStyle = "#f4ecd8";
+    ctx.fill();
+    ctx.fillStyle = "rgba(190,180,155,0.55)";
+    for (const [x, y, r] of [
+      [108, 108, 13],
+      [146, 96, 9],
+      [138, 142, 15],
+      [104, 150, 8],
+    ] as const) {
+      ctx.beginPath();
+      ctx.arc(x, y, r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  return texture;
+}
+
+/** 只重建海水漸層貼圖（時段每分鐘更新時用，不動刻度尺）。 */
+function refreshWaterTexture(state: SceneState, palette: DayPalette): void {
+  const waterTexture = makeWaterTexture(state.range.bottom, palette);
+  for (const mat of state.waterMats) {
+    if (mat.map && mat.map !== waterTexture) mat.map.dispose();
+    mat.map = waterTexture;
+    mat.needsUpdate = true;
+  }
+}
+
+/**
+ * 把時段調色盤套用到場景：主光（太陽/月光）角度與色溫、半球光、
+ * 補光、曝光與環境反射、霧色、海面反光、水下光束、雲色與透明度、
+ * 星星亮度、太陽/月亮圓盤、燈塔燈、載具燈與水母發光。
+ * refreshWater=true 時連海水漸層一起換色（每分鐘更新）。
+ */
+function applyDayPhase(
+  state: SceneState,
+  palette: DayPalette,
+  refreshWater = false,
+): void {
+  state.palette = palette;
+  state.sun.color.set(palette.sunColor);
+  state.sun.intensity = palette.sunIntensity;
+  state.sun.position.set(...palette.sunPos);
+  state.hemi.color.set(palette.hemiSky);
+  state.hemi.groundColor.set(palette.hemiGround);
+  state.hemi.intensity = palette.hemiIntensity;
+  state.fill.color.set(palette.fillColor);
+  state.fill.intensity = palette.fillIntensity;
+  state.frontFill.color.set(palette.frontColor);
+  state.frontFill.intensity = palette.frontIntensity;
+  state.renderer.toneMappingExposure = palette.exposure;
+  state.scene.environmentIntensity = palette.envIntensity;
+  if (state.scene.fog instanceof THREE.Fog) {
+    state.scene.fog.color.set(palette.fogColor);
+  }
+  const seaMat = state.seaSurface.material;
+  seaMat.color.set(palette.seaSurfaceColor);
+  seaMat.opacity = palette.seaSurfaceOpacity;
+  seaMat.roughness = palette.seaSurfaceRoughness;
+  for (const ray of state.rays) {
+    ray.material.color.set(palette.rayColor);
+    ray.material.opacity = palette.rayOpacity;
+  }
+  for (const cloud of state.clouds) {
+    cloud.sprite.material.opacity = palette.cloudOpacity;
+    cloud.sprite.material.color.set(palette.cloudTint);
+  }
+  state.stars.material.opacity = palette.starOpacity;
+  state.sunSprite.material.opacity = palette.sunDiscOpacity;
+  state.sunSprite.material.color.set(palette.sunDiscColor);
+  state.moonSprite.material.opacity = palette.moonOpacity;
+  state.lighthouseLight.intensity = palette.night * 42;
+  // 程序化載具燈夜間更亮；模型自帶發光材質（載具燈、水母）同理：
+  // 第一次見到時記下基準強度，之後依時段倍率縮放，不累乘。
+  state.assets.lamp.emissiveIntensity = palette.lampIntensity;
+  for (const [key, mat] of state.assets.modelMatCache) {
+    if (!(mat instanceof THREE.MeshStandardMaterial)) continue;
+    if (mat.emissiveIntensity <= 0) continue;
+    const base =
+      (mat.userData.baseEmissiveIntensity as number | undefined) ??
+      mat.emissiveIntensity;
+    mat.userData.baseEmissiveIntensity = base;
+    mat.emissiveIntensity =
+      base *
+      (key.startsWith("jellyfish")
+        ? palette.jellyBoost
+        : 1 + palette.night * 1.6);
+  }
+  // 海鷗夜間休息（applyVerticalRange 也會依範圍判斷，這裡即時同步）。
+  for (const bird of state.birds) {
+    if (palette.daylight <= 0.22) bird.group.visible = false;
+    else if (state.range.top >= 0.9) bird.group.visible = true;
+  }
+  if (refreshWater) refreshWaterTexture(state, palette);
 }
 
 // 資訊卡左右滑動切換：門檻與滑出時間比照詳情頁名稱列
@@ -2187,12 +2371,274 @@ function CardSparkline({
   );
 }
 
+// ---- 渲染品質（四級）與 context 生命週期 ----
+// 桌面大畫布＋Retina DPR 2 時 drawing buffer 可達約 2000×1200，
+// 再疊 MSAA 與陰影 pass，GPU 壓力遠大於手機。M1 桌面 Chrome
+// （ANGLE/Metal）實測：完整與輕量（pixelRatio 1.25、無陰影、
+// 無 MSAA）都曾 context lost 且重試失敗，同一台 WebKit 與手機
+// 正常。因此桌面（寬視窗＋滑鼠）預設直接用保守模式啟動：
+// pixelRatio 1、無陰影、無 MSAA、裝飾減半、跳過 PMREM 環境
+// 貼圖、模型延遲且限流載入；穩定運行 20 秒後才把 pixelRatio
+// 逐步升到 1.25（不重建場景）。保守模式再中斷就降到最簡模式
+// （pixelRatio 0.75、裝飾再減、只載載具模型）。手機維持完整
+// 模式，中斷/FPS 過低才逐級降。哪一級出過事記在 localStorage
+// （7 天），下次直接從更保守的一級啟動，不必再中斷一次。
+type TerrainQuality = "full" | "lite" | "safe" | "minimal";
+const TIER_RANK: Record<TerrainQuality, number> = {
+  full: 0,
+  lite: 1,
+  safe: 2,
+  minimal: 3,
+};
+const QUALITY_STORAGE_KEY = "gu-piao-kan-pan:terrain3d-quality-v2";
+const QUALITY_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+interface QualityRecord {
+  /** 最近出事（context lost / 啟動失敗 / FPS 過低）的品質級。 */
+  avoidTier?: TerrainQuality;
+  avoidAt?: number;
+  stableTier?: TerrainQuality;
+  stableAt?: number;
+}
+
+function readQualityRecord(): QualityRecord {
+  try {
+    const raw = window.localStorage.getItem(QUALITY_STORAGE_KEY);
+    if (raw) return JSON.parse(raw) as QualityRecord;
+  } catch {
+    // localStorage 不可用或內容損壞：當作沒有紀錄。
+  }
+  return {};
+}
+
+function writeQualityRecord(patch: QualityRecord) {
+  try {
+    window.localStorage.setItem(
+      QUALITY_STORAGE_KEY,
+      JSON.stringify({ ...readQualityRecord(), ...patch }),
+    );
+  } catch {
+    // 記不住也沒關係，本次工作階段仍維持降級。
+  }
+}
+
+function rememberAvoidTier(tier: TerrainQuality) {
+  writeQualityRecord({ avoidTier: tier, avoidAt: Date.now() });
+}
+
+function rememberStableTier(tier: TerrainQuality) {
+  writeQualityRecord({ stableTier: tier, stableAt: Date.now() });
+}
+
+/** 比 tier 更保守一級（最簡模式已是底）。 */
+function tierBelow(tier: TerrainQuality): TerrainQuality {
+  return tier === "full"
+    ? "lite"
+    : tier === "lite"
+      ? "safe"
+      : "minimal";
+}
+
+/** 桌面判定：寬視窗＋精確指標（滑鼠）。iPad 等觸控大螢幕走
+ * 手機路徑（WebKit 實測正常，不必保守）。 */
+function isDesktopLike(): boolean {
+  try {
+    return (
+      window.innerWidth >= 768 &&
+      window.matchMedia("(pointer: fine)").matches
+    );
+  } catch {
+    return false;
+  }
+}
+
+function initialQuality(): TerrainQuality {
+  const base: TerrainQuality = isDesktopLike() ? "safe" : "full";
+  const record = readQualityRecord();
+  if (
+    record.avoidTier &&
+    typeof record.avoidAt === "number" &&
+    Date.now() - record.avoidAt < QUALITY_TTL_MS
+  ) {
+    const candidate = tierBelow(record.avoidTier);
+    if (TIER_RANK[candidate] > TIER_RANK[base]) return candidate;
+  }
+  return base;
+}
+
+/** 依品質級與畫布 CSS 尺寸決定 pixelRatio：完整模式手機維持
+ * DPR 上限 2、桌面大畫布封頂總像素；輕量上限 1.25；保守模式
+ * 先用 1，穩定後 upgraded 才升到輕量上限；最簡模式 0.75。 */
+function pixelRatioFor(
+  width: number,
+  height: number,
+  tier: TerrainQuality,
+  upgraded = false,
+): number {
+  const dpr = window.devicePixelRatio || 1;
+  if (tier === "minimal") return 0.75;
+  if (tier === "safe" && !upgraded) return Math.min(dpr, 1);
+  const prCap = tier === "full" ? 2 : 1.25;
+  const areaCap = tier === "full" ? 1_900_000 : 1_000_000;
+  const areaPr =
+    width > 0 && height > 0 ? Math.sqrt(areaCap / (width * height)) : prCap;
+  return Math.max(0.75, Math.min(dpr, prCap, areaPr));
+}
+
+// 啟動診斷：失敗畫面直接顯示階段與關鍵參數（renderer 建立/
+// 環境貼圖/場景建立/模型載入進度/首次 render/context lost
+// 時機），使用者截圖就能定位，不必開 console 猜。
+interface TerrainDiag {
+  stage: string;
+  tier: TerrainQuality;
+  canvasW: number;
+  canvasH: number;
+  bufferW: number;
+  bufferH: number;
+  dpr: number;
+  rendererParams: string;
+  modelsLoaded: number;
+  modelsFailed: number;
+  modelsTotal: number;
+  frames: number;
+  aliveMs: number;
+  error?: string;
+}
+
+function formatDiag(diag: TerrainDiag): string {
+  const parts = [
+    `階段 ${diag.stage}`,
+    `品質 ${diag.tier}`,
+    `畫布 ${diag.canvasW}×${diag.canvasH}`,
+    `buffer ${diag.bufferW}×${diag.bufferH}`,
+    `DPR ${diag.dpr}`,
+    diag.rendererParams,
+    `模型 ${diag.modelsLoaded}/${diag.modelsTotal}（失敗 ${diag.modelsFailed}）`,
+    `幀 ${diag.frames}`,
+    `存活 ${(diag.aliveMs / 1000).toFixed(1)}s`,
+  ];
+  if (diag.error) parts.push(`錯誤 ${diag.error.slice(0, 160)}`);
+  return parts.join(" · ");
+}
+
+// 目前存活的 renderer（全 app 同時只應有一個 3D 場景）。建立
+// 新 renderer 前先釋放殘留的舊的：React double mount、進出
+// 切換時 cleanup 若因任何原因沒跑到，舊 context 佔著 Chrome
+// 的數量上限（約 16 個），累積後新 context 建不起來或被瀏覽器
+// 強制回收（context lost）。登記表確保永遠不超過一個。
+let activeRenderer: THREE.WebGLRenderer | null = null;
+
+// 建立 WebGL renderer，失敗時依序降級重試：先用完整參數
+// （antialias），不行就關 antialias，最後用最保守的參數
+// （low-power、不要求高效能、failIfMajorPerformanceCaveat 明確
+// 關閉）。輕量模式直接從關 antialias 開始。three r163 起只
+// 支援 WebGL2，沒有 WebGL1 fallback，降級只能降 context 參數。
+// 每次嘗試都讓 three 建新的 canvas：getContext 失敗的 canvas
+// 會被鎖定在該模式，reuse 同一張 canvas 重試永遠失敗。桌面
+// Chrome 的 chrome://gpu 顯示 WebGL Hardware accelerated 卻建
+// 不起來時，多半是參數組合或 context 數量上限問題，降級＋
+// 正確釋放（releaseRenderer）就能啟動；全部失敗才真的判定
+// WebGL 不可用。
+function createRenderer(
+  tier: TerrainQuality,
+  largeCanvas: boolean,
+): { renderer: THREE.WebGLRenderer; paramsLabel: string; alpha: boolean } {
+  if (activeRenderer) {
+    console.warn("[Terrain3D] 發現未釋放的舊 renderer，先釋放再建立新的");
+    releaseRenderer(activeRenderer);
+  }
+  // 參數選擇（Chrome/ANGLE-Metal 桌面曾 context lost，同一台
+  // M1 的 WebKit webview 與手機正常）：
+  // - 大畫布（桌面）不開 antialias：MSAA renderbuffer 在
+  //   約 2000×1200＋alpha 下是 ANGLE/Metal 的高風險組合，
+  //   pixelRatio 超採樣已能補償鋸齒；手機小畫布維持 MSAA。
+  // - stencil 一律關：場景不用 stencil，少一個 attachment。
+  // - powerPreference：完整/輕量不指定（default），避免雙顯卡
+  //   機器切換 GPU 觸發 context 重置；保守/最簡直接 low-power。
+  //   preserveDrawingBuffer 維持預設 false，不讓瀏覽器每幀複製
+  //   drawing buffer。
+  const conservative: THREE.WebGLRendererParameters = {
+    antialias: false,
+    alpha: false,
+    powerPreference: "low-power",
+    failIfMajorPerformanceCaveat: false,
+    stencil: false,
+  };
+  const noAa: THREE.WebGLRendererParameters = {
+    antialias: false,
+    alpha: true,
+    stencil: false,
+    failIfMajorPerformanceCaveat: false,
+  };
+  const attempts: THREE.WebGLRendererParameters[] =
+    tier === "safe" || tier === "minimal"
+      ? [{ ...noAa, powerPreference: "low-power" }, conservative]
+      : tier === "lite" || largeCanvas
+        ? [noAa, conservative]
+        : [
+            {
+              antialias: true,
+              alpha: true,
+              stencil: false,
+              failIfMajorPerformanceCaveat: false,
+            },
+            noAa,
+            conservative,
+          ];
+  let lastError: unknown = null;
+  for (const params of attempts) {
+    try {
+      const renderer = new THREE.WebGLRenderer(params);
+      const gl = renderer.getContext();
+      if (!gl || gl.isContextLost()) {
+        releaseRenderer(renderer);
+        throw new Error("WebGL context 建立後立即遺失");
+      }
+      activeRenderer = renderer;
+      return {
+        renderer,
+        alpha: params.alpha === true,
+        paramsLabel: `AA ${params.antialias ? "開" : "關"} · alpha ${params.alpha ? "開" : "關"} · power ${params.powerPreference ?? "default"}`,
+      };
+    } catch (err) {
+      lastError = err;
+      console.warn("[Terrain3D] WebGL renderer 建立失敗，降級重試", params, err);
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error("WebGL unavailable");
+}
+
+// 完整釋放 renderer：dispose 只清 GPU 資源，context 本身還佔著
+// Chrome 的 WebGL context 數量上限（約 16 個），必須
+// forceContextLoss 才真的還回去。3D 元件每次進出（切清單/3D、
+// 切分頁、進詳情）都重建 renderer，不釋放的話在長駐的桌面
+// 分頁裡進出多次就會建不出新 context，誤判成 WebGL 不可用。
+function releaseRenderer(renderer: THREE.WebGLRenderer) {
+  if (activeRenderer === renderer) activeRenderer = null;
+  try {
+    renderer.dispose();
+  } catch {
+    // 已遺失的 context dispose 可能拋錯，忽略即可。
+  }
+  try {
+    renderer.forceContextLoss();
+  } catch {
+    // 同上。
+  }
+  renderer.domElement.remove();
+}
+
 export function Terrain3D({
   stocks,
+  isHoldings,
   showPnl,
   onSelect,
 }: {
   stocks: StockRow[];
+  /** 庫存分頁：載具大小依市值權重、資訊卡顯示對組合影響與
+   * （開關開啟時）損益；其他分頁無權重，大小均一微調、不顯示
+   * 組合/損益行。元件以 tab id 為 key，切分頁整體重建。 */
+  isHoldings: boolean;
   /** 「顯示損益」開關：開啟才在資訊卡顯示持股損益金額。 */
   showPnl: boolean;
   onSelect: (itemId: number) => void;
@@ -2200,7 +2646,111 @@ export function Terrain3D({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const sceneRef = useRef<SceneState | null>(null);
   const dark = usePrefersDark();
-  const [failed, setFailed] = useState(false);
+  // 時段調色盤（裝置本地時間）：每分鐘重算一次，關鍵幀之間
+  // 連續插值，所以清晨/黃昏是慢慢變色、不是整點跳變。
+  const [palette, setPalette] = useState<DayPalette>(() =>
+    dayPaletteAt(new Date()),
+  );
+  const paletteRef = useRef(palette);
+  paletteRef.current = palette;
+  const [clockLabel, setClockLabel] = useState(() => {
+    const now = new Date();
+    return `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
+  });
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      const now = new Date();
+      setPalette(dayPaletteAt(now));
+      setClockLabel(
+        `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`,
+      );
+    }, 60_000);
+    return () => window.clearInterval(timer);
+  }, []);
+  // 時段變了就套用到已建立的場景（燈光/霧/海水漸層/太陽月亮…）。
+  useEffect(() => {
+    const state = sceneRef.current;
+    if (state) {
+      applyDayPhase(state, palette, true);
+      // 太陽位置跟著時段移動（高度比例在 applyVerticalRange 換算）。
+      applyVerticalRange(state, state.range, palette, false);
+    }
+  }, [palette]);
+  // 啟動失敗訊息（null=正常）；attempt 遞增觸發場景重建（重試）。
+  const [failed, setFailed] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0);
+  // 渲染品質：桌面預設保守啟動（見 initialQuality），context
+  // lost / FPS 過低時逐級降並記住出事的級。qualityRef 供場景
+  // 建立 effect 讀取（effect 只依 attempt 重跑，品質切換一定
+  // 伴隨 attempt 遞增，不需把 quality 放進 deps）。
+  const [quality, setQuality] = useState<TerrainQuality>(() =>
+    initialQuality(),
+  );
+  const qualityRef = useRef(quality);
+  qualityRef.current = quality;
+  // 最近一次失敗的診斷（失敗畫面顯示；context lost 自動恢復
+  // 用完額度時，顯示最後一次中斷的診斷）。
+  const [diag, setDiag] = useState<TerrainDiag | null>(null);
+  const lastDiagRef = useRef<TerrainDiag | null>(null);
+  // 自動恢復中（context lost 後重建期間顯示「恢復中」而非錯誤）。
+  const [recovering, setRecovering] = useState(false);
+  // sceneOn=false 時場景 effect 不建立 renderer：重建先拆舊場景
+  // （cleanup 釋放 context），隔 350ms 再建新的，讓瀏覽器 GPU
+  // 程序先處理完舊 context 的 forceContextLoss，避免與新
+  // context 建立同幀相撞被誤回收。
+  const [sceneOn, setSceneOn] = useState(true);
+  const rebuildTimerRef = useRef<number | null>(null);
+  // 連續自動恢復次數（場景穩定運行 20 秒後歸零）；超過上限
+  // 才顯示失敗訊息與手動重試按鈕，避免無限重建迴圈。
+  const autoRecoveriesRef = useRef(0);
+  const rebuildScene = useCallback(() => {
+    setSceneOn(false);
+    if (rebuildTimerRef.current != null)
+      window.clearTimeout(rebuildTimerRef.current);
+    rebuildTimerRef.current = window.setTimeout(() => {
+      rebuildTimerRef.current = null;
+      setAttempt((a) => a + 1);
+      setSceneOn(true);
+    }, 350);
+  }, []);
+  // context lost 自動恢復：降一級品質（記住出事的級，下次
+  // 直接從更保守啟動）＋重建整個場景，不依賴 three 在原
+  // context 上恢復 render target（陰影/環境貼圖在 restored
+  // 後不保證完整）。次數用完才交給手動重試，並顯示診斷。
+  const requestAutoRecovery = useCallback(() => {
+    if (autoRecoveriesRef.current >= 3) {
+      setRecovering(false);
+      setDiag(lastDiagRef.current);
+      setFailed(
+        "3D 畫面中斷（圖形裝置重置或資源不足），可以重新嘗試，或切回清單模式。",
+      );
+      return;
+    }
+    autoRecoveriesRef.current += 1;
+    rememberAvoidTier(qualityRef.current);
+    const next = tierBelow(qualityRef.current);
+    qualityRef.current = next;
+    setQuality(next);
+    setRecovering(true);
+    rebuildScene();
+  }, [rebuildScene]);
+  // FPS 持續過低（完整模式）：降輕量重建一次；已降過就不再
+  // 重建（避免迴圈），維持現況。
+  const requestFpsDowngrade = useCallback(() => {
+    if (qualityRef.current !== "full") return;
+    rememberAvoidTier("full");
+    qualityRef.current = "lite";
+    setQuality("lite");
+    setRecovering(true);
+    rebuildScene();
+  }, [rebuildScene]);
+  useEffect(
+    () => () => {
+      if (rebuildTimerRef.current != null)
+        window.clearTimeout(rebuildTimerRef.current);
+    },
+    [],
+  );
   // 選取狀態：點載具/潛水艇或下方名稱列選取該股（放大＋光圈＋
   // 資訊列），再點一次已選取的或點資訊列的股票名稱進詳情頁。
   const [selectedId, setSelectedId] = useState<number | null>(null);
@@ -2248,10 +2798,16 @@ export function Terrain3D({
         code: s.code,
         changePct: s.quote?.changePct ?? null,
         industryName: s.industry.name,
-        weight:
-          s.shares != null && s.quote?.price != null ? s.shares * s.quote.price : 0,
+        // 庫存依市值權重（位置與大小）；其他分頁無持股權重，
+        // 用漲跌幅絕對值當「份量」：波動大的靠中央、略大隻，
+        // 平盤也不會消失（基準 1）。
+        weight: isHoldings
+          ? s.shares != null && s.quote?.price != null
+            ? s.shares * s.quote.price
+            : 0
+          : 1 + Math.min(Math.abs(s.quote?.changePct ?? 0), 10) / 10,
       })),
-    [stocks],
+    [stocks, isHoldings],
   );
   // 動態垂直範圍：以當日最大漲/跌幅為上下限加一點留白。
   const range = useMemo(
@@ -2260,10 +2816,12 @@ export function Terrain3D({
   );
   const rangeRef = useRef(range);
   rangeRef.current = range;
-  // 選股列與上一檔/下一檔的順序：市值權重由大到小（與位置一致）。
+  // 選股列與上一檔/下一檔的順序：庫存依市值權重由大到小（與
+  // 位置一致）；其他分頁維持清單順序（含該分頁的排序偏好），
+  // 與使用者在清單看到的一致。
   const sortedPlots = useMemo(
-    () => [...plots].sort((a, b) => b.weight - a.weight),
-    [plots],
+    () => (isHoldings ? [...plots].sort((a, b) => b.weight - a.weight) : plots),
+    [plots, isHoldings],
   );
   const selectedPlot =
     sortedPlots.find((p) => p.id === selectedId) ?? null;
@@ -2590,19 +3148,118 @@ export function Terrain3D({
     return { high: dayHigh, low: dayLow };
   })();
 
-  // ---- 場景建立（掛載一次；離開 3D 模式整體釋放）----
+  // ---- 場景建立（掛載一次；離開 3D 模式整體釋放；attempt 變
+  // 化是失敗後的重試，先跑舊場景 cleanup 釋放 context 再重建）----
   useEffect(() => {
     const container = containerRef.current;
-    if (!container) return;
+    if (!container || !sceneOn) return;
+    const tier = qualityRef.current;
+    // lite 以下（輕量/保守/最簡）共通：無陰影、裝飾減量。
+    const lite = TIER_RANK[tier] >= 1;
+    const minimal = tier === "minimal";
+    // 啟動診斷（階段/參數/模型進度/幀數/存活時間）：失敗或
+    // context lost 時寫入 lastDiagRef，失敗畫面直接顯示。
+    const sceneStartedAtMs = performance.now();
+    const diag: TerrainDiag = {
+      stage: "建立 renderer",
+      tier,
+      canvasW: container.clientWidth,
+      canvasH: container.clientHeight,
+      bufferW: 0,
+      bufferH: 0,
+      dpr: window.devicePixelRatio || 1,
+      rendererParams: "—",
+      modelsLoaded: 0,
+      modelsFailed: 0,
+      modelsTotal: 0,
+      frames: 0,
+      aliveMs: 0,
+    };
+    const snapshotDiag = (stage?: string, error?: unknown) => {
+      if (stage) diag.stage = stage;
+      diag.aliveMs = performance.now() - sceneStartedAtMs;
+      if (error != null)
+        diag.error = error instanceof Error ? error.message : String(error);
+      lastDiagRef.current = { ...diag };
+      return lastDiagRef.current;
+    };
     let state: SceneState;
+    // catch 清理用：renderer 建立成功後才有值，用來區分「WebGL
+    // 建不起來」與「場景建立中途失敗」，也避免失敗路徑漏掉
+    // context 不釋放。
+    let rendererForCleanup: THREE.WebGLRenderer | null = null;
+    let disposed = false;
+    let contextLost = false;
+    let lostTimer: number | null = null;
+    let stableTimer: number | null = null;
     try {
-      const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
-      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-      renderer.setClearColor(0x000000, 0);
-      renderer.shadowMap.enabled = true;
+      const {
+        renderer,
+        paramsLabel,
+        alpha: rendererAlpha,
+      } = createRenderer(
+        tier,
+        container.clientWidth * container.clientHeight > 700_000,
+      );
+      rendererForCleanup = renderer;
+      diag.rendererParams = paramsLabel;
+      console.info(
+        `[Terrain3D] renderer 建立成功（品質 ${tier}，${paramsLabel}，畫布 ${diag.canvasW}×${diag.canvasH}，DPR ${diag.dpr}）`,
+      );
+      // 關 shader 編譯錯誤檢查：three 預設每次編譯後同步查詢
+      // program 狀態，在 ANGLE 上會造成 GPU 同步等待，19 個模型
+      // 陸續載入編譯時尤其明顯；正式版不需要這個診斷。
+      renderer.debug.checkShaderErrors = false;
+      // context 中途遺失（GPU 重置、context 數量超限被瀏覽器
+      // 強制回收等）：自己 preventDefault（不依賴 three 的內部
+      // 處理，確保 restored 事件有機會觸發），停掉渲染迴圈，
+      // 然後不論 restored 是否到來都走自動恢復——降輕量＋
+      // 重建整個場景。原地 restored 後陰影/環境 render target
+      // 不保證完整，重建才可靠；使用者只看到短暫「恢復中」，
+      // 不必自己按重試。連續失敗超過上限才顯示錯誤與按鈕。
+      const onContextLost = (event: Event) => {
+        event.preventDefault();
+        if (disposed || contextLost) return;
+        contextLost = true;
+        snapshotDiag("context lost");
+        console.warn(
+          `[Terrain3D] WebGL context 遺失，自動恢復（降一級重建）：${formatDiag(diag)}`,
+        );
+        if (state?.raf) window.cancelAnimationFrame(state.raf);
+        setRecovering(true);
+        if (lostTimer != null) window.clearTimeout(lostTimer);
+        // 給瀏覽器一點時間完成 GPU 重置，再拆舊建新。
+        lostTimer = window.setTimeout(() => {
+          lostTimer = null;
+          if (!disposed) requestAutoRecovery();
+        }, 1200);
+      };
+      const onContextRestored = () => {
+        if (disposed || !contextLost) return;
+        // context 已恢復也重建：換輕量參數並確保所有 render
+        // target 都是新建的，不留半損壞狀態。
+        if (lostTimer != null) {
+          window.clearTimeout(lostTimer);
+          lostTimer = null;
+        }
+        requestAutoRecovery();
+      };
+      renderer.domElement.addEventListener("webglcontextlost", onContextLost);
+      renderer.domElement.addEventListener(
+        "webglcontextrestored",
+        onContextRestored,
+      );
+      renderer.setPixelRatio(
+        pixelRatioFor(container.clientWidth, container.clientHeight, tier),
+      );
+      // alpha 關閉的保守參數成功時，canvas 不透明：用時段霧色
+      // 當底色，不讓畫面變全黑（漸層背景被蓋住而已）。
+      if (rendererAlpha) renderer.setClearColor(0x000000, 0);
+      else renderer.setClearColor(paletteRef.current.fogColor, 1);
+      renderer.shadowMap.enabled = !lite;
       renderer.shadowMap.type = THREE.PCFShadowMap;
       renderer.toneMapping = THREE.ACESFilmicToneMapping;
-      renderer.toneMappingExposure = 1.08;
+      renderer.toneMappingExposure = paletteRef.current.exposure;
       renderer.domElement.style.display = "block";
       // 拖曳旋轉不被瀏覽器手勢攔截，也不能選取/長按跳出選單反白。
       renderer.domElement.style.touchAction = "none";
@@ -2612,12 +3269,29 @@ export function Terrain3D({
       container.appendChild(renderer.domElement);
 
       const scene = new THREE.Scene();
+      // 遠景霧：顏色依時段（清晨粉霧、黃昏橙霧、夜晚深藍），
+      // 距離拉遠只柔化遠景鯨魚/行星，不影響載具與刻度判讀。
+      scene.fog = new THREE.Fog(paletteRef.current.fogColor, 58, 150);
       // 環境反射（IBL）：金屬/玻璃/漆面材質有反射質感，強度壓低
-      // 不搶海空剖面的光影。
-      const pmrem = new THREE.PMREMGenerator(renderer);
-      scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
-      scene.environmentIntensity = 0.45;
-      pmrem.dispose();
+      // 不搶海空剖面的光影。保守/最簡模式跳過 PMREM（多一個
+      // render pass＋shader 編譯，桌面 Chrome 中斷的嫌疑之一，
+      // 燈光已足夠）；建立失敗也不擋場景，降級成無環境反射。
+      diag.stage = "建立環境貼圖";
+      if (tier === "full" || tier === "lite") {
+        try {
+          const pmrem = new THREE.PMREMGenerator(renderer);
+          scene.environment = pmrem.fromScene(
+            new RoomEnvironment(),
+            0.04,
+          ).texture;
+          pmrem.dispose();
+        } catch (err) {
+          console.warn("[Terrain3D] 環境貼圖建立失敗，略過 IBL", err);
+          scene.environment = null;
+        }
+      }
+      scene.environmentIntensity = paletteRef.current.envIntensity;
+      diag.stage = "建立場景";
       const camera = new THREE.PerspectiveCamera(42, 1, 0.1, 180);
       camera.position.set(11, 6, 18);
 
@@ -2637,12 +3311,25 @@ export function Terrain3D({
       controls.autoRotate = !reducedMotion;
       controls.autoRotateSpeed = 0.4;
 
-      const hemi = new THREE.HemisphereLight(0xcfe4ff, 0x1d4a63, 0.85);
+      const pal = paletteRef.current;
+      const hemi = new THREE.HemisphereLight(
+        pal.hemiSky,
+        pal.hemiGround,
+        pal.hemiIntensity,
+      );
       scene.add(hemi);
-      const sun = new THREE.DirectionalLight(0xfff2dd, 2.5);
-      sun.position.set(12, 16, 8);
-      sun.castShadow = true;
-      sun.shadow.mapSize.set(2048, 2048);
+      // 主光：清晨東邊低角度暖光、白天高掛、黃昏西邊夕陽、
+      // 夜間換成冷色月光（位置/色溫/強度全依時段調色盤）。
+      const sun = new THREE.DirectionalLight(pal.sunColor, pal.sunIntensity);
+      sun.position.set(...pal.sunPos);
+      sun.castShadow = !lite;
+      // 陰影貼圖依畫布大小：桌面大畫布用 1024（陰影覆蓋整個
+      // 剖面，本來就柔和），手機小畫布維持 2048 細節。
+      const shadowSize =
+        container.clientWidth * container.clientHeight > 700_000
+          ? 1024
+          : 2048;
+      sun.shadow.mapSize.set(shadowSize, shadowSize);
       sun.shadow.camera.left = -36;
       sun.shadow.camera.right = 36;
       sun.shadow.camera.top = 36;
@@ -2651,11 +3338,11 @@ export function Terrain3D({
       sun.shadow.bias = -0.0004;
       sun.shadow.normalBias = 0.03;
       scene.add(sun);
-      const fill = new THREE.DirectionalLight(0xdfe8ff, 0.35);
+      const fill = new THREE.DirectionalLight(pal.fillColor, pal.fillIntensity);
       fill.position.set(-10, 7, -10);
       scene.add(fill);
       // 正面補光，讓水下潛水艇與魚看得清楚。
-      const frontFill = new THREE.DirectionalLight(0xcfeaff, 0.6);
+      const frontFill = new THREE.DirectionalLight(pal.frontColor, pal.frontIntensity);
       frontFill.position.set(2, 1.5, 18);
       scene.add(frontFill);
 
@@ -2668,7 +3355,7 @@ export function Terrain3D({
 
       // 海水體：半透明漸層（越深越暗），depthWrite 關閉避免透明面
       // 互相遮擋；內襯 BackSide 讓從水面往下看也是水色。
-      const waterTexture = makeWaterTexture(rangeRef.current.bottom, dark);
+      const waterTexture = makeWaterTexture(rangeRef.current.bottom, pal);
       const waterMat = new THREE.MeshStandardMaterial({
         map: waterTexture,
         roughness: 0.35,
@@ -2723,13 +3410,18 @@ export function Terrain3D({
 
       // 海面：波浪起伏的半透明平面（頂點動畫，幅度輕微）。
       const seaSurface = new THREE.Mesh(
-        new THREE.PlaneGeometry(SITE_W, SITE_D, 52, 36),
+        new THREE.PlaneGeometry(
+          SITE_W,
+          SITE_D,
+          minimal ? 20 : lite ? 30 : 52,
+          minimal ? 14 : lite ? 20 : 36,
+        ),
         new THREE.MeshStandardMaterial({
-          color: "#57b6dd",
-          roughness: 0.25,
+          color: pal.seaSurfaceColor,
+          roughness: pal.seaSurfaceRoughness,
           metalness: 0.05,
           transparent: true,
-          opacity: 0.5,
+          opacity: pal.seaSurfaceOpacity,
           depthWrite: false,
           side: THREE.DoubleSide,
         }),
@@ -2742,13 +3434,13 @@ export function Terrain3D({
 
       // 水下光束：幾道斜射的淡光，營造淺海透亮感。
       const rays: THREE.Mesh<THREE.PlaneGeometry, THREE.MeshBasicMaterial>[] = [];
-      for (let i = 0; i < 4; i++) {
+      for (let i = 0; i < (minimal ? 1 : lite ? 2 : 4); i++) {
         const ray = new THREE.Mesh(
           new THREE.PlaneGeometry(1.1 + rand() * 0.9, 11.5),
           new THREE.MeshBasicMaterial({
-            color: 0xbfeaff,
+            color: pal.rayColor,
             transparent: true,
-            opacity: 0.07,
+            opacity: pal.rayOpacity,
             depthWrite: false,
             side: THREE.DoubleSide,
             blending: THREE.AdditiveBlending,
@@ -2815,7 +3507,7 @@ export function Terrain3D({
         });
       };
       const tropical = ["#f97316", "#38bdf8", "#fb7185", "#facc15", "#34d399"];
-      for (let i = 0; i < 10; i++) {
+      for (let i = 0; i < (minimal ? 3 : lite ? 5 : 10); i++) {
         addFish({
           kind: "reef",
           tint: tropical[i % tropical.length] ?? "#f97316",
@@ -2870,7 +3562,7 @@ export function Terrain3D({
         dir: -1,
       });
       const jellyTints = ["#f472b6", "#a78bfa", "#67e8f9", "#93c5fd"];
-      for (let i = 0; i < 4; i++) {
+      for (let i = 0; i < (minimal ? 1 : lite ? 2 : 4); i++) {
         addFish({
           kind: "jelly",
           tint: jellyTints[i % jellyTints.length] ?? "#f472b6",
@@ -2884,7 +3576,7 @@ export function Terrain3D({
       }
 
       // 星星：只在高空（火箭高度附近）出現。
-      const starCount = 260;
+      const starCount = minimal ? 60 : lite ? 130 : 260;
       const starPositions = new Float32Array(starCount * 3);
       const starHeightFracs = new Float32Array(starCount);
       for (let i = 0; i < starCount; i++) {
@@ -2907,8 +3599,9 @@ export function Terrain3D({
           color: 0xffffff,
           size: 0.09,
           transparent: true,
-          opacity: 0.85,
+          opacity: pal.starOpacity,
           depthWrite: false,
+          fog: false,
         }),
       );
       scene.add(stars);
@@ -2916,12 +3609,14 @@ export function Terrain3D({
       // 雲：低中空緩慢漂移（reduced-motion 時靜止）。
       const cloudTexture = makeCloudTexture();
       const clouds: Cloud[] = [];
-      for (let i = 0; i < 7; i++) {
+      for (let i = 0; i < (minimal ? 2 : lite ? 4 : 7); i++) {
         const material = new THREE.SpriteMaterial({
           map: cloudTexture,
           transparent: true,
-          opacity: 0.5,
+          opacity: pal.cloudOpacity,
+          color: pal.cloudTint,
           depthWrite: false,
+          fog: false,
         });
         const cloud = new THREE.Sprite(material);
         const angle = rand() * Math.PI * 2;
@@ -2940,7 +3635,7 @@ export function Terrain3D({
       // 海鷗：少量、低空飛翔（高空/太空層沒有鳥），兩隻滑翔、
       // 兩隻拍翼，模型載入前墊程序化小鳥。
       const birds: Bird[] = [];
-      for (let i = 0; i < 4; i++) {
+      for (let i = 0; i < (minimal ? 1 : lite ? 2 : 4); i++) {
         const bird = buildBird(assets);
         bird.heightFrac = 0.16 + rand() * 0.22;
         bird.baseY = 1.8 + rand() * 2.2;
@@ -2989,6 +3684,38 @@ export function Terrain3D({
       addProp("planet", 5.8, 10, -11, 0.8);
       addProp("satellite", -9, 9, -9.5, 0.78);
 
+      // 太陽/月亮圓盤（遠景 sprite，位置依時段與天空高度在
+      // applyVerticalRange 換算，透明度依調色盤）。
+      const sunSprite = new THREE.Sprite(
+        new THREE.SpriteMaterial({
+          map: makeSunTexture(),
+          transparent: true,
+          opacity: pal.sunDiscOpacity,
+          color: pal.sunDiscColor,
+          depthWrite: false,
+          fog: false,
+        }),
+      );
+      sunSprite.scale.set(9, 9, 1);
+      sunSprite.position.set(pal.sunDiscX, 4, -15);
+      scene.add(sunSprite);
+      const moonSprite = new THREE.Sprite(
+        new THREE.SpriteMaterial({
+          map: makeMoonTexture(),
+          transparent: true,
+          opacity: pal.moonOpacity,
+          depthWrite: false,
+          fog: false,
+        }),
+      );
+      moonSprite.scale.set(5.2, 5.2, 1);
+      moonSprite.position.set(-11.5, 8, -15);
+      scene.add(moonSprite);
+      // 燈塔燈：夜間亮起（applyDayPhase 依 night 強度，tick 緩慢明暗）。
+      const lighthouseLight = new THREE.PointLight(0xffd9a0, pal.night * 42, 30, 1.7);
+      lighthouseLight.position.set(-12.6, 3.1, -5.6);
+      scene.add(lighthouseLight);
+
       state = {
         renderer,
         scene,
@@ -3008,6 +3735,14 @@ export function Terrain3D({
         props,
         stars,
         starHeightFracs,
+        hemi,
+        sun,
+        fill,
+        frontFill,
+        sunSprite,
+        moonSprite,
+        lighthouseLight,
+        palette: pal,
         range: rangeRef.current,
         rangeTarget: rangeRef.current,
         plots: new Map(),
@@ -3020,40 +3755,141 @@ export function Terrain3D({
         raf: 0,
       };
       sceneRef.current = state;
-      // 現成寫實風模型非同步載入（載具 9 檔約 1.9MB＋裝飾
-      // 10 檔約 0.8MB，meshopt 壓縮）：載入前載具/裝飾先用
-      // 程序化版本顯示，每載好一個就換裝（載具走 modelsTick
-      // 同步、裝飾直接 installDecorModel）；載入失敗就一直用
-      // 程序化版本，不白屏、不擋場景。
+      // 現成寫實風模型非同步載入（19 檔共約 4.7MB，普通量化
+      // GLB、不用 meshopt/WASM，理由見檔頭註解）：載入前載具/
+      // 裝飾先用程序化版本顯示，每載好一個就換裝（載具走
+      // modelsTick 同步、裝飾直接 installDecorModel）；真的載入
+      // 失敗才保留程序化版本，不白屏、不擋場景。
       const modelLoader = new GLTFLoader();
-      modelLoader.setMeshoptDecoder(MeshoptDecoder);
-      for (const [key, url] of Object.entries(MODEL_URLS) as [
-        ModelKey,
-        string,
-      ][]) {
-        modelLoader.load(
-          url,
-          (gltf) => {
-            state.models.set(key, gltf.scene);
-            state.modelAnims.set(key, gltf.animations);
-            installDecorModel(state, key);
-            setModelsTick((t) => t + 1);
-          },
-          undefined,
-          () => {
-            // 載入失敗：保留程序化載具/裝飾即可。
-          },
-        );
+      // 限流載入：19 個模型一次全載會讓貼圖上傳與 shader
+      // 編譯擠在同一段時間爆發，桌面 Chrome/ANGLE 曾因此
+      // context lost。完整模式同時 4 個、輕量 3 個、保守 2 個
+      // 且等首幀穩定後才開始、最簡 1 個且只載載具模型（裝飾
+      // 維持程序化，貼圖記憶體大減）；分散後每個模型到齊就
+      // 換裝，視覺上只是陸續出現。
+      const VEHICLE_MODEL_KEYS: ModelKey[] = [
+        "shipSailboat",
+        "shipFishing",
+        "shipContainer",
+        "heli",
+        "jet",
+        "rocket",
+        "turtle",
+        "sub",
+        "wreck",
+      ];
+      const modelQueue = (
+        Object.entries(MODEL_URLS) as [ModelKey, string][]
+      )
+        .filter(([key]) => !minimal || VEHICLE_MODEL_KEYS.includes(key))
+        .map(([key, url]) => ({ key, url, attempts: 0 }));
+      diag.modelsTotal = modelQueue.length;
+      const modelConcurrency =
+        tier === "full" ? 4 : tier === "lite" ? 3 : tier === "safe" ? 2 : 1;
+      let modelInFlight = 0;
+      const loadNextModel = () => {
+        while (
+          !disposed &&
+          modelInFlight < modelConcurrency &&
+          modelQueue.length > 0
+        ) {
+          const next = modelQueue.shift();
+          if (!next) break;
+          const { key, url } = next;
+          modelInFlight += 1;
+          modelLoader.load(
+            url,
+            (gltf) => {
+              modelInFlight -= 1;
+              // 場景已拆除（離開 3D/重建中）就丟棄結果，不碰已
+              // 釋放的 renderer/scene，也不對已卸載元件 setState。
+              if (disposed) return;
+              try {
+                state.models.set(key, gltf.scene);
+                state.modelAnims.set(key, gltf.animations);
+                installDecorModel(state, key);
+                // 新裝上的模型材質也要吃目前時段的發光倍率。
+                applyDayPhase(state, state.palette);
+                diag.modelsLoaded += 1;
+              } catch (err) {
+                // 單一模型安裝失敗只影響該模型（保留程序化版），
+                // 不擋佇列裡其他模型。
+                diag.modelsFailed += 1;
+                console.warn(`[Terrain3D] 模型安裝失敗：${key}`, err);
+              }
+              if (
+                diag.modelsLoaded + diag.modelsFailed >= diag.modelsTotal
+              ) {
+                console.info(
+                  `[Terrain3D] 模型載入完成：成功 ${diag.modelsLoaded}/${diag.modelsTotal}，失敗 ${diag.modelsFailed}`,
+                );
+              }
+              setModelsTick((t) => t + 1);
+              loadNextModel();
+            },
+            undefined,
+            (err) => {
+              modelInFlight -= 1;
+              if (disposed) return;
+              // 失敗要留痕跡（以前靜默吞掉，Chrome 上模型全滅
+              // 也看不出原因），並隔一下重試一次（暫時性網路
+              // 失敗不該讓整個場景一直用程序化版）；再失敗才
+              // 保留程序化版本。
+              console.warn(`[Terrain3D] 模型載入失敗：${key} ${url}`, err);
+              if (next.attempts >= 1) diag.modelsFailed += 1;
+              if (next.attempts < 1) {
+                next.attempts += 1;
+                window.setTimeout(() => {
+                  if (disposed) return;
+                  modelQueue.push(next);
+                  loadNextModel();
+                }, 1500);
+              }
+              loadNextModel();
+            },
+          );
+        }
+      };
+      // 保守/最簡模式先讓場景本身渲染穩定，再開始載模型：
+      // 若連空場景都中斷，診斷能明確排除模型貼圖嫌疑。
+      const modelStartDelayMs =
+        tier === "safe" ? 500 : tier === "minimal" ? 1200 : 0;
+      if (modelStartDelayMs > 0) {
+        window.setTimeout(() => {
+          if (!disposed && !contextLost) loadNextModel();
+        }, modelStartDelayMs);
+      } else {
+        loadNextModel();
       }
       // 初始動態範圍套用到環境（海水深度、刻度、生物/海鷗/道具位置）。
-      applyVerticalRange(state, rangeRef.current, dark);
+      applyVerticalRange(state, rangeRef.current, pal);
 
+      // 保守模式穩定後 pixelRatio 升級旗標（resize 時維持）。
+      let prUpgraded = false;
       let framed = false;
-      const resize = () => {
+      let lastResizeAt = 0;
+      let lastSizeW = 0;
+      let lastSizeH = 0;
+      let resizeTimer: number | null = null;
+      const applyResize = () => {
         const w = container.clientWidth;
         const h = container.clientHeight;
         if (w === 0 || h === 0) return;
+        if (framed && w === lastSizeW && h === lastSizeH) return;
+        lastSizeW = w;
+        lastSizeH = h;
+        lastResizeAt = performance.now();
+        // pixelRatio 隨畫布面積封頂（桌面大畫布降 buffer 像素，
+        // 手機維持清晰）；只在真的改變時才重設，避免 buffer 反覆
+        // 重新配置。
+        const pr = pixelRatioFor(w, h, tier, prUpgraded);
+        if (Math.abs(pr - renderer.getPixelRatio()) > 0.01)
+          renderer.setPixelRatio(pr);
         renderer.setSize(w, h);
+        diag.canvasW = w;
+        diag.canvasH = h;
+        diag.bufferW = renderer.domElement.width;
+        diag.bufferH = renderer.domElement.height;
         camera.aspect = w / h;
         camera.updateProjectionMatrix();
         if (!framed) {
@@ -3069,6 +3905,25 @@ export function Terrain3D({
           camera.position.copy(dir.multiplyScalar(dist));
           camera.position.y += controls.target.y;
         }
+      };
+      // ResizeObserver 合併：選股時容器高度有 300ms CSS 過渡，
+      // 每幀 setSize 會讓 drawing buffer 連續重新配置（桌面
+      // 大 buffer 尤其傷 GPU，甚至觸發 context lost）。最多
+      // 每 120ms 套用一次，期間 canvas 由 overflow hidden 裁切
+      // 暫時頂著，過渡結束後 trailing 呼叫補上最終尺寸。
+      const resize = () => {
+        if (!framed || performance.now() - lastResizeAt >= 120) {
+          applyResize();
+          return;
+        }
+        if (resizeTimer != null) return;
+        resizeTimer = window.setTimeout(
+          () => {
+            resizeTimer = null;
+            if (!disposed && !contextLost) applyResize();
+          },
+          120 - (performance.now() - lastResizeAt),
+        );
       };
       resize();
       const observer = new ResizeObserver(resize);
@@ -3140,9 +3995,20 @@ export function Terrain3D({
           pickActionRef.current(id);
         }
       };
+      // hover 判定用 rAF 節流：桌面滑鼠移動事件頻率很高，每次
+      // 都 raycast 海面網格（數千三角形）是純 CPU 浪費，一幀
+      // 最多算一次、只算最新位置。
+      let hoverRaf = 0;
+      let hoverPos: { x: number; y: number } | null = null;
       const onPointerMove = (e: PointerEvent) => {
         if (e.pointerType !== "mouse" || e.buttons !== 0) return;
-        setHovered(pick(e.clientX, e.clientY));
+        hoverPos = { x: e.clientX, y: e.clientY };
+        if (hoverRaf) return;
+        hoverRaf = window.requestAnimationFrame(() => {
+          hoverRaf = 0;
+          if (disposed || contextLost || !hoverPos) return;
+          setHovered(pick(hoverPos.x, hoverPos.y));
+        });
       };
       const onPointerLeave = () => setHovered(null);
       renderer.domElement.addEventListener("pointerdown", onPointerDown);
@@ -3160,13 +4026,48 @@ export function Terrain3D({
       ) as THREE.BufferAttribute;
       let lastMs = performance.now();
       let prevSelectedY: number | null = null;
+      // FPS 監測（只在完整模式）：暖機 4 秒（模型載入/shader
+      // 編譯的頓挫不算），之後連續 90 幀平均幀間隔 >42ms
+      // （約 <24fps）就自動降輕量重建一次。切分頁/背景的大間隔
+      // （>250ms）不計入，避免誤判。
+      const sceneStartedAt = performance.now();
+      let fpsFrames = 0;
+      let fpsTotalMs = 0;
+      let fpsDowngradeRequested = false;
+      let frameCount = 0;
       const tick = () => {
+        if (disposed || contextLost) return;
         state.raf = window.requestAnimationFrame(tick);
         const nowMs = performance.now();
         const t = nowMs / 1000;
+        const frameMs = nowMs - lastMs;
         // 真實時間步進（上限 50ms），動畫速度不隨幀率改變。
-        const dt = Math.min(0.05, Math.max(0.001, (nowMs - lastMs) / 1000));
+        const dt = Math.min(0.05, Math.max(0.001, frameMs / 1000));
         lastMs = nowMs;
+        frameCount += 1;
+        if (
+          !lite &&
+          !fpsDowngradeRequested &&
+          nowMs - sceneStartedAt > 4000 &&
+          frameMs <= 250 &&
+          document.visibilityState === "visible"
+        ) {
+          fpsFrames += 1;
+          fpsTotalMs += frameMs;
+          if (fpsFrames >= 90) {
+            const avgMs = fpsTotalMs / fpsFrames;
+            fpsFrames = 0;
+            fpsTotalMs = 0;
+            if (avgMs > 42) {
+              fpsDowngradeRequested = true;
+              console.warn(
+                `[Terrain3D] FPS 過低（平均幀間隔 ${avgMs.toFixed(1)}ms），降輕量模式`,
+              );
+              requestFpsDowngrade();
+              return;
+            }
+          }
+        }
         // 動態範圍平滑過渡：新報價改變上下限時，環境與尺逐步
         // 插值到位（不重建貼圖），到位後重建一次漸層/刻度。
         if (!state.reducedMotion) {
@@ -3183,7 +4084,7 @@ export function Terrain3D({
               Math.abs(top - tgt.top) <= 0.004 &&
               Math.abs(bottom - tgt.bottom) <= 0.004
             ) {
-              applyVerticalRange(state, tgt, state.dark, true);
+              applyVerticalRange(state, tgt, state.palette, true);
             } else {
               applyVerticalRange(
                 state,
@@ -3193,7 +4094,7 @@ export function Terrain3D({
                   span: top - bottom,
                   seaFraction: top / (top - bottom),
                 }),
-                state.dark,
+                state.palette,
                 false,
               );
             }
@@ -3211,7 +4112,10 @@ export function Terrain3D({
             );
           }
           seaPos.needsUpdate = true;
-          state.seaSurface.geometry.computeVertexNormals();
+          // 法線重算是 CPU 工作：輕量模式每 3 幀算一次即可，
+          // 波浪光影差異看不出來。
+          if (!lite || frameCount % 3 === 0)
+            state.seaSurface.geometry.computeVertexNormals();
         }
         for (const [id, node] of state.plots) {
           // 高度/深度平滑升降：目標以最新漲跌%與目前（過渡中）
@@ -3448,7 +4352,12 @@ export function Terrain3D({
             cloud.sprite.position.x += dt * 0.21;
             if (cloud.sprite.position.x > 25) cloud.sprite.position.x = -25;
           }
-          state.stars.material.opacity = 0.72 + Math.sin(t * 1.8) * 0.18;
+          // 星星閃爍：基準亮度依時段（夜晚最亮、白天只剩太空層微光）。
+          state.stars.material.opacity =
+            state.palette.starOpacity * (0.82 + Math.sin(t * 1.8) * 0.18);
+          // 燈塔燈夜間緩慢明暗（白天強度為 0）。
+          state.lighthouseLight.intensity =
+            state.palette.night * 42 * (0.72 + Math.sin(t * 1.4) * 0.28);
         }
         // 選取聚焦中該檔升降時，鏡頭跟著平移（保持相對位置），
         // 不讓載具飄出畫面中心；使用者已拉遠時不打擾。
@@ -3485,19 +4394,109 @@ export function Terrain3D({
           }
         }
         controls.update();
-        renderer.render(scene, camera);
+        try {
+          renderer.render(scene, camera);
+        } catch (err) {
+          // render 拋錯（shader 編譯/資源問題）：停迴圈、顯示
+          // 階段診斷，不讓例外每幀重複拋、畫面無聲凍結。
+          const firstFrame = diag.frames === 0;
+          snapshotDiag(firstFrame ? "首次 render" : "渲染中", err);
+          console.error(
+            `[Terrain3D] render 失敗：${formatDiag(diag)}`,
+            err,
+          );
+          rememberAvoidTier(tier);
+          setDiag(lastDiagRef.current);
+          setRecovering(false);
+          setFailed(
+            firstFrame
+              ? "3D 場景啟動失敗，可以重新嘗試，或切回清單模式。"
+              : "3D 畫面中斷（圖形裝置重置或資源不足），可以重新嘗試，或切回清單模式。",
+          );
+          disposed = true;
+          window.cancelAnimationFrame(state.raf);
+          return;
+        }
+        diag.frames += 1;
+        if (diag.frames === 1) {
+          diag.stage = "運行中";
+          diag.bufferW = renderer.domElement.width;
+          diag.bufferH = renderer.domElement.height;
+          console.info(
+            `[Terrain3D] 首幀渲染成功（品質 ${tier}，buffer ${diag.bufferW}×${diag.bufferH}）`,
+          );
+        }
       };
+      diag.stage = "首次 render";
       tick();
+      // 場景建好開始渲染：結束「恢復中」狀態；穩定運行 20 秒
+      // 後把自動恢復次數歸零（之後再中斷可重新自動恢復）、記下
+      // 此品質級在本機穩定過。保守模式此時才逐步升級：只把
+      // pixelRatio 從 1 升到 1.25 上限（不重建、不開陰影/MSAA，
+      // 升級本身不引入新的高風險組合）。
+      setRecovering(false);
+      stableTimer = window.setTimeout(() => {
+        stableTimer = null;
+        if (disposed || contextLost) return;
+        autoRecoveriesRef.current = 0;
+        rememberStableTier(tier);
+        if (tier === "safe" && !prUpgraded) {
+          prUpgraded = true;
+          const w = container.clientWidth;
+          const h = container.clientHeight;
+          if (w > 0 && h > 0) {
+            renderer.setPixelRatio(pixelRatioFor(w, h, tier, true));
+            renderer.setSize(w, h);
+            diag.bufferW = renderer.domElement.width;
+            diag.bufferH = renderer.domElement.height;
+            console.info(
+              `[Terrain3D] 保守模式穩定，pixelRatio 升級（buffer ${diag.bufferW}×${diag.bufferH}）`,
+            );
+          }
+        }
+      }, 20_000);
 
       return () => {
-        observer.disconnect();
+        // 拆除順序：先停渲染迴圈與所有計時/監聽，確保之後沒有
+        // 任何回呼碰已釋放的 context；再釋放場景資源；最後
+        // dispose + forceContextLoss 把 context 還給瀏覽器。
+        disposed = true;
         window.cancelAnimationFrame(state.raf);
+        if (hoverRaf) window.cancelAnimationFrame(hoverRaf);
+        if (lostTimer != null) window.clearTimeout(lostTimer);
+        if (stableTimer != null) window.clearTimeout(stableTimer);
+        if (resizeTimer != null) window.clearTimeout(resizeTimer);
+        observer.disconnect();
+        renderer.domElement.removeEventListener(
+          "webglcontextlost",
+          onContextLost,
+        );
+        renderer.domElement.removeEventListener(
+          "webglcontextrestored",
+          onContextRestored,
+        );
         renderer.domElement.removeEventListener("pointerdown", onPointerDown);
         renderer.domElement.removeEventListener("pointerup", onPointerUp);
         renderer.domElement.removeEventListener("pointermove", onPointerMove);
         renderer.domElement.removeEventListener("pointerleave", onPointerLeave);
         renderer.domElement.removeEventListener("wheel", onWheel);
         controls.dispose();
+        // 共用幾何/材質/貼圖只 dispose 一次（載具與裝飾大量
+        // 共用 assets，重複 dispose 雖多半無害，但順序混亂時
+        // 可能在 context 已遺失後還觸發 GL 呼叫）。
+        const disposedGeometries = new Set<THREE.BufferGeometry>();
+        const disposedMaterials = new Set<THREE.Material>();
+        const disposedTextures = new Set<THREE.Texture>();
+        const disposeMaterial = (m: THREE.Material) => {
+          if (disposedMaterials.has(m)) return;
+          disposedMaterials.add(m);
+          const withMap = m as THREE.MeshStandardMaterial;
+          if (withMap.map && !disposedTextures.has(withMap.map)) {
+            disposedTextures.add(withMap.map);
+            withMap.map.dispose();
+          }
+          m.dispose();
+        };
         scene.traverse((obj) => {
           if (
             obj instanceof THREE.Mesh ||
@@ -3505,28 +4504,49 @@ export function Terrain3D({
             obj instanceof THREE.LineLoop ||
             obj instanceof THREE.Points
           ) {
-            obj.geometry.dispose();
-            const material = obj.material as THREE.Material | THREE.Material[];
-            for (const m of Array.isArray(material) ? material : [material]) {
-              const withMap = m as THREE.MeshStandardMaterial;
-              withMap.map?.dispose();
-              m.dispose();
+            if (!disposedGeometries.has(obj.geometry)) {
+              disposedGeometries.add(obj.geometry);
+              obj.geometry.dispose();
             }
+            const material = obj.material as THREE.Material | THREE.Material[];
+            for (const m of Array.isArray(material) ? material : [material])
+              disposeMaterial(m);
           } else if (obj instanceof THREE.Sprite) {
-            obj.material.map?.dispose();
-            obj.material.dispose();
+            disposeMaterial(obj.material);
           }
         });
         scene.environment?.dispose();
-        renderer.dispose();
-        renderer.domElement.remove();
+        // dispose + forceContextLoss + 移除 canvas，把 context
+        // 還給瀏覽器，進出 3D 多次也不會耗盡數量上限。
+        releaseRenderer(renderer);
         if (sceneRef.current === state) sceneRef.current = null;
       };
-    } catch {
-      setFailed(true);
+    } catch (err) {
+      // 不要把所有錯誤都誤報成 WebGL 不可用：renderer 建不起來
+      // （降級重試全失敗）才是 WebGL 問題，之後的場景建立錯誤
+      // 另報，並把原始錯誤留在 console 方便診斷。
+      snapshotDiag(undefined, err);
+      console.error(
+        `[Terrain3D] 3D 啟動失敗：${formatDiag(diag)}`,
+        err,
+      );
+      rememberAvoidTier(tier);
+      setDiag(lastDiagRef.current);
+      setRecovering(false);
+      if (rendererForCleanup) {
+        releaseRenderer(rendererForCleanup);
+        if (sceneRef.current?.renderer === rendererForCleanup) {
+          sceneRef.current = null;
+        }
+        setFailed("3D 場景啟動失敗，可以重新嘗試，或切回清單模式。");
+      } else {
+        setFailed(
+          "這台裝置無法啟動 3D（WebGL 不可用），可以用下方名稱列選股查看詳情，或切回清單模式。",
+        );
+      }
       return;
     }
-  }, []);
+  }, [attempt, sceneOn, requestAutoRecovery, requestFpsDowngrade]);
 
   // ---- 資料同步：位置/大小、載具級別、標籤、主題 ----
   useEffect(() => {
@@ -3539,17 +4559,14 @@ export function Terrain3D({
       state.dark = dark;
       for (const node of state.plots.values()) node.labelKey = "";
     }
-    for (const cloud of state.clouds) {
-      cloud.sprite.material.opacity = dark ? 0.2 : 0.5;
-    }
     // 動態範圍變了就設為過渡目標，tick 平滑插值過去（不跳位）；
     // 主題切換或 reduced-motion 則直接套用。
     const rangeChanged =
       Math.abs(state.rangeTarget.top - range.top) > 0.01 ||
       Math.abs(state.rangeTarget.bottom - range.bottom) > 0.01;
     if (rangeChanged) state.rangeTarget = range;
-    if (darkChanged || (rangeChanged && state.reducedMotion)) {
-      applyVerticalRange(state, range, dark);
+    if (rangeChanged && state.reducedMotion) {
+      applyVerticalRange(state, range, state.palette);
     }
 
     const data = [...plots].sort((a, b) => b.weight - a.weight);
@@ -3566,7 +4583,7 @@ export function Terrain3D({
         positions.push({ x, z, dist: Math.hypot(x, z) });
       }
     }
-    // 市值最大的放中央，往外遞減。
+    // 權重最大的放中央，往外遞減（庫存=市值、其他分頁=漲跌幅）。
     positions.sort((a, b) => a.dist - b.dist);
 
     const seen = new Set<number>();
@@ -3574,8 +4591,12 @@ export function Terrain3D({
       seen.add(item.id);
       const pos = positions[index] ?? { x: 0, z: 0 };
       const ratio = maxWeight > 0 ? item.weight / maxWeight : 0;
-      // 載具大小隨市值權重：權重越大越大。
-      const scaleBase = 0.72 + 0.62 * Math.sqrt(ratio);
+      // 載具大小：庫存隨市值權重；其他分頁無權重，
+      // 均一大小再依漲跌幅微調（平盤 0.95、±10% 約 1.2），
+      // 不讓任何一檔因「沒權重」縮到看不見。
+      const scaleBase = isHoldings
+        ? 0.72 + 0.62 * Math.sqrt(ratio)
+        : 0.95 + 0.25 * (Math.min(Math.abs(item.changePct ?? 0), 10) / 10);
       const kind = kindFor(item.changePct);
       const pct = Math.abs(item.changePct ?? 0);
       // 潛水艇艇身顏色依水下分級（中跌用中層綠）。
@@ -3619,6 +4640,7 @@ export function Terrain3D({
         const spriteMaterial = new THREE.SpriteMaterial({
           transparent: true,
           depthTest: false,
+          fog: false,
         });
         const sprite = new THREE.Sprite(spriteMaterial);
         const labelScale = n > 16 ? 1.2 : 1.5;
@@ -3741,7 +4763,8 @@ export function Terrain3D({
         };
       }
     }
-  }, [plots, dark, range, modelsTick]);
+    // attempt：重試重建場景後，即使報價沒變也要把載具同步進新場景。
+  }, [plots, dark, range, modelsTick, attempt]);
 
   // 選股後鏡頭平滑拉近聚焦該檔（保持目前方向、距離適中看得到
   // 載具與標籤，仍可拖曳旋轉）；取消選擇平滑拉回全景視角。
@@ -3780,21 +4803,23 @@ export function Terrain3D({
       target,
       pos: target.clone().add(dir.multiplyScalar(9)),
     };
-  }, [effectiveSelectedId]);
+    // attempt：重試重建場景後，恢復選取聚焦。
+  }, [effectiveSelectedId, attempt]);
 
-  // 背景漸層跟著動態範圍：海平面位置浮動，天空/海水顏色以實際
-  // 漲跌幅取色（小漲天空頂端仍淺藍、淺跌水底仍透亮）。
+  // 背景漸層跟著動態範圍與時段：海平面位置浮動，天空/海水顏色
+  // 以實際漲跌幅取色（小漲天空頂端仍淺色、淺跌水底仍透亮），
+  // 色調依本地時間（清晨粉橙、白天藍、黃昏橙紅、夜晚深藍）。
   const background = (() => {
-    const stops: [number, string][] = [[range.top, seaAirColorAt(range.top, dark)]];
+    const stops: [number, string][] = [[range.top, seaAirColorAt(range.top, palette)]];
     for (const pct of [10, 6, 3]) {
-      if (pct < range.top && pct > 0) stops.push([pct, seaAirColorAt(pct, dark)]);
+      if (pct < range.top && pct > 0) stops.push([pct, seaAirColorAt(pct, palette)]);
     }
-    if (range.top > 0) stops.push([0, seaAirColorAt(0, dark)]);
-    if (range.bottom < 0) stops.push([0, seaAirColorAt(-0.001, dark)]);
+    if (range.top > 0) stops.push([0, seaAirColorAt(0, palette)]);
+    if (range.bottom < 0) stops.push([0, seaAirColorAt(-0.001, palette)]);
     for (const pct of [-2, -4, -7]) {
-      if (pct > range.bottom && pct < 0) stops.push([pct, seaAirColorAt(pct, dark)]);
+      if (pct > range.bottom && pct < 0) stops.push([pct, seaAirColorAt(pct, palette)]);
     }
-    stops.push([range.bottom, seaAirColorAt(range.bottom, dark)]);
+    stops.push([range.bottom, seaAirColorAt(range.bottom, palette)]);
     const css = stops
       .map(
         ([pct, color]) =>
@@ -3807,7 +4832,7 @@ export function Terrain3D({
   return (
     <section
       ref={sectionRef}
-      aria-label="3D 持股全景"
+      aria-label={isHoldings ? "3D 持股全景" : "3D 全景"}
       className="mt-3 select-none overflow-x-clip [-webkit-touch-callout:none] [&_*]:select-none [&_*]:[-webkit-touch-callout:none]"
       onContextMenu={(e) => e.preventDefault()}
       onDragStart={(e) => e.preventDefault()}
@@ -3817,8 +4842,8 @@ export function Terrain3D({
         ref={containerRef}
         data-no-pull-refresh
         role="img"
-        aria-label={`3D 海空剖面：${plots.length} 檔持股，海平面以下依跌幅分級，小跌是海龜、中跌是潛水艇、大跌是沉船，跌越多潛越深，海水越深顏色越深，有礁魚、魚群、水母與遠景鯨魚；海面有浮標與燈塔，海面以上依漲幅分級，船、直升機、戰鬥機、火箭，低空有海鷗，越高越接近太空。高度與深度代表今日漲跌幅。拖曳旋轉、雙指縮放，點載具或水下物件選取，再點一次查看詳情。`}
-        className="w-full touch-none overflow-hidden rounded-xl border border-[var(--border)] transition-[height] duration-300 ease-out"
+        aria-label={`3D 海空剖面：${plots.length} 檔${isHoldings ? "持股" : "標的"}，海平面以下依跌幅分級，小跌是海龜、中跌是潛水艇、大跌是沉船，跌越多潛越深，海水越深顏色越深，有礁魚、魚群、水母與遠景鯨魚；海面有浮標與燈塔，海面以上依漲幅分級，船、直升機、戰鬥機、火箭，低空有海鷗，越高越接近太空。高度與深度代表今日漲跌幅。場景光線依裝置本地時間變化，目前為${palette.label}。拖曳旋轉、雙指縮放，點載具或水下物件選取，再點一次查看詳情。`}
+        className="relative w-full touch-none overflow-hidden rounded-xl border border-[var(--border)] transition-[height] duration-300 ease-out"
         style={{
           // 選股時場景收一點高度，底部資訊卡與載具同時入鏡、
           // 卡片不擋場景；取消選擇平滑回復全景高度。
@@ -3827,10 +4852,53 @@ export function Terrain3D({
           background,
         }}
       >
+        {/* 時段小牌：場景依裝置本地時間變化（清晨/白天/黃昏/夜晚）。 */}
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute left-2.5 top-2.5 rounded-full border border-white/35 bg-black/40 px-2.5 py-1 text-[11px] font-medium leading-none text-white backdrop-blur-sm"
+        >
+          {palette.label} {clockLabel}
+        </div>
+        {recovering && !failed && (
+          <div
+            role="status"
+            className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-3 px-6 text-center"
+          >
+            <p className="text-sm text-white/85 [text-shadow:0_1px_3px_rgba(0,0,0,0.6)]">
+              3D 畫面恢復中…
+            </p>
+          </div>
+        )}
         {failed && (
-          <p className="flex h-full items-center justify-center px-6 text-center text-sm text-[var(--dim)]">
-            這台裝置無法啟動 3D（WebGL 不可用），可以用下方名稱列選股查看詳情，或切回清單模式。
-          </p>
+          <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 px-6 text-center">
+            <p className="text-sm text-white/85 [text-shadow:0_1px_3px_rgba(0,0,0,0.6)]">
+              {failed}
+            </p>
+            {diag && (
+              <p className="max-w-full break-all font-mono text-[11px] leading-relaxed text-white/60">
+                診斷：{formatDiag(diag)}
+              </p>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                // 手動重試是最後手段：重置自動恢復額度並再降
+                // 一級品質（已是最簡就維持），走與自動恢復相同
+                // 的拆舊→隔一小段→建新流程。
+                autoRecoveriesRef.current = 0;
+                const next = tierBelow(qualityRef.current);
+                qualityRef.current = next;
+                setQuality(next);
+                setFailed(null);
+                setDiag(null);
+                setRecovering(true);
+                rebuildScene();
+              }}
+              className="min-h-9 rounded-full border border-[var(--border)] bg-[var(--surface)] px-4 text-sm font-medium text-[var(--text)]"
+            >
+              重新嘗試
+            </button>
+          </div>
         )}
       </div>
       {selectedPlot && (
@@ -3887,9 +4955,20 @@ export function Terrain3D({
                 </button>
                 <span className="font-mono text-sm text-[var(--dim)]">
                   {selectedPlot.code}
+                  {selectedQuote?.contractMonth && (
+                    <> · TX {selectedQuote.contractMonth}</>
+                  )}
                 </span>
                 <span className="text-xs text-[var(--dim)]">
-                  {selectedPlot.industryName ?? "產業分類未知"}
+                  {selectedStock?.instrumentType === "INDEX"
+                    ? "指數"
+                    : selectedStock?.instrumentType === "FUTURE"
+                      ? "期貨"
+                      : selectedStock?.instrumentType === "ETF"
+                        ? "ETF"
+                        : selectedStock && selectedStock.currency !== "TWD"
+                          ? "美股"
+                          : (selectedPlot.industryName ?? "產業分類未知")}
                 </span>
               </div>
               <div className="text-xs text-[var(--dim)]">
@@ -3937,13 +5016,19 @@ export function Terrain3D({
                     <div className="flex justify-between">
                       <span className="text-[var(--dim)]">今日高</span>
                       <span className="font-mono font-medium">
-                        {fmtPrice(dayRange.high)}
+                        {fmtQuotePrice(
+                          dayRange.high,
+                          selectedStock?.instrumentType ?? "EQUITY",
+                        )}
                       </span>
                     </div>
                     <div className="flex justify-between">
                       <span className="text-[var(--dim)]">今日低</span>
                       <span className="font-mono font-medium">
-                        {fmtPrice(dayRange.low)}
+                        {fmtQuotePrice(
+                          dayRange.low,
+                          selectedStock?.instrumentType ?? "EQUITY",
+                        )}
                       </span>
                     </div>
                   </>
@@ -3960,21 +5045,23 @@ export function Terrain3D({
                     {fmtPct(trend30)}
                   </span>
                 </div>
-                <div className="flex justify-between">
-                  <span className="text-[var(--dim)]">對今日組合</span>
-                  <span
-                    className={`font-mono font-medium ${trendClass(contributionPct)}`}
-                  >
-                    {contributionPct == null
-                      ? "—"
-                      : `${contributionPct > 0 ? "+" : ""}${contributionPct.toFixed(2)}%`}
-                  </span>
-                </div>
+                {isHoldings && (
+                  <div className="flex justify-between">
+                    <span className="text-[var(--dim)]">對今日組合</span>
+                    <span
+                      className={`font-mono font-medium ${trendClass(contributionPct)}`}
+                    >
+                      {contributionPct == null
+                        ? "—"
+                        : `${contributionPct > 0 ? "+" : ""}${contributionPct.toFixed(2)}%`}
+                    </span>
+                  </div>
+                )}
               </div>
             </div>
           )}
 
-          {selectedPnl && selectedStock && (
+          {isHoldings && selectedPnl && selectedStock && (
             <div className="mt-2.5 flex flex-wrap gap-x-3 gap-y-0.5 border-t border-[var(--border)] pt-2 font-mono text-xs text-[var(--dim)]">
               <span>
                 持股 <span className="text-[var(--text)]">{fmtInt(selectedStock.shares)}</span>

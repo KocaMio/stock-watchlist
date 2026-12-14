@@ -37,7 +37,8 @@ CC BY 4.0 條款：https://creativecommons.org/licenses/by/4.0/
 | `ringed-planet.glb` | Ringed Planet | 裝飾：高空環行星 | https://vinish.dev/free-3d-models/space | 42 KB |
 | `satellite.glb` | Satellite | 裝飾：高空衛星 | https://vinish.dev/free-3d-models/space | 103 KB |
 
-載具約 1.9 MB＋裝飾約 0.8 MB，總量約 2.7 MB。下載直連
+載具＋裝飾總量約 4.7 MB（原 meshopt 壓縮約 2.7 MB，2026-12-14
+深夜解壓，原因見下）。下載直連
 （免登入）：`https://models.vinish.dev/<分類>/<模型>.glb`，
 pirate-ships、birds、lighthouses 分類在
 `https://vinish-models.pages.dev/`（如
@@ -46,9 +47,14 @@ pirate-ships、birds、lighthouses 分類在
 
 ## 修改說明（CC BY 要求標示變更）
 
-- 以 gltf-transform 最佳化：meshopt 幾何壓縮、貼圖縮至
-  512px、移除未引用資料；`ghost-ship.glb` 另減面至約 25%
-  （93,581 → 31,671 三角面）。
+- 以 gltf-transform 最佳化：貼圖縮至 512px、移除未引用資料；
+  `ghost-ship.glb` 另減面至約 25%（93,581 → 31,671 三角面）。
+  原本另有 meshopt 幾何壓縮，2026-12-14 深夜移除：meshopt
+  解碼器是 WebAssembly，Chrome 在 CSP 無 wasm-unsafe-eval 時
+  擋掉解碼、19 個模型全部靜默退回程序化版（WebKit 不擋，
+  手機正常、桌面 Chrome 不正常）。現為普通量化 GLB（保留
+  KHR_mesh_quantization），總量約 2.7 MB → 4.7 MB，程式不
+  再載入 MeshoptDecoder；之後更新模型也不要加回 meshopt。
 - 程式內換色：直升機/戰鬥機塗裝、潛水艇艇身改深綠、海龜
   龜殼/皮膚色相微調、船與火箭/沉船整體色票微調（個體變化）。
 - 海龜鰭狀肢/頭用模型獨立節點在程式內划水擺動（模型自帶
@@ -61,7 +67,7 @@ pirate-ships、birds、lighthouses 分類在
   三角面、礁魚 6,434 → 2,534、水母 5,672 → 3,228、鯨魚
   12,564 → 6,952、環行星 10,048 → 3,516 等）、只保留需要
   的動畫片段（海鷗只留 Fly/Glide、其餘只留 Swim/Pulse/
-  Spin/Track），meshopt 壓縮。程式內換色：礁魚體色五色、
+  Spin/Track）。程式內換色：礁魚體色五色、
   水母發光色四色、海馬色相微調；水母觸手隔一根隱藏（省
   draw call）、鯨魚隱藏噴水節點；魚群/水母/鯨魚/海馬/海鷗/
   衛星播放模型自帶動畫，礁魚尾鰭/胸鰭以 tick 擺動。

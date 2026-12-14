@@ -51,8 +51,31 @@ setFailureNoticeText((_error, message) => `操作失敗：${message}`);
 
 const FIELDS = actionFields<typeof Actions>();
 const TAB_STORAGE_KEY = "gu-piao-kan-pan:selected-tab";
+// 舊版只有庫存清單能切 3D，偏好存在這個 key；新版每分頁各自
+// 記住（TAB_VIEW_STORAGE_KEY），舊 key 保留作庫存分頁的預設值。
 const VIEW_STORAGE_KEY = "gu-piao-kan-pan:holdings-view";
+const TAB_VIEW_STORAGE_KEY = "gu-piao-kan-pan:tab-views";
 const SORT_STORAGE_KEY = "gu-piao-kan-pan:sort-prefs";
+
+type TabViewMode = "list" | "terrain";
+
+/** 每分頁的檢視模式（tabId → 清單/3D 全景），localStorage 持久化。 */
+function loadTabViews(): Record<number, TabViewMode> {
+  try {
+    const raw = window.localStorage.getItem(TAB_VIEW_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const views: Record<number, TabViewMode> = {};
+    for (const [tabId, value] of Object.entries(parsed)) {
+      const id = Number(tabId);
+      if (!Number.isInteger(id)) continue;
+      if (value === "list" || value === "terrain") views[id] = value;
+    }
+    return views;
+  } catch {
+    return {};
+  }
+}
 
 /** 每分頁的檢視排序偏好（tabId → pref），localStorage 持久化。 */
 function loadSortPrefs(): Record<number, SortPref> {
@@ -256,9 +279,12 @@ function Overview({
   const visibleTabs = tabs.filter((t) => !t.hidden);
   // 快訊列關閉後本次開啟期間不再顯示，重開 app 恢復（不持久化）。
   const [tickerDismissed, setTickerDismissed] = useState(false);
-  // 庫存清單的檢視模式：2D 清單或 3D 持股全景（海空剖面：漲船/直升機/戰鬥機/火箭、跌海龜/潛水艇/沉船），記住上次選擇。
-  // 3D 只在庫存清單出現、不顯示任何金額；其他分頁維持清單。
-  const [holdingsView, setHoldingsView] = useState<"list" | "terrain">(() => {
+  // 每個股票分頁的檢視模式：2D 清單或 3D 全景（海空剖面：漲船/
+  // 直升機/戰鬥機/火箭、跌海龜/潛水艇/沉船），各分頁記住自己的
+  // 選擇；新聞分頁沒有 3D。庫存分頁在尚無新版紀錄時沿用舊版
+  // holdings-view 偏好。
+  const [tabViews, setTabViews] = useState<Record<number, TabViewMode>>(loadTabViews);
+  const [legacyHoldingsView] = useState<TabViewMode>(() => {
     try {
       const stored = window.localStorage.getItem(VIEW_STORAGE_KEY);
       return stored === "terrain" || stored === "city" ? "terrain" : "list";
@@ -266,15 +292,27 @@ function Overview({
       return "list";
     }
   });
-  const setHoldingsViewPersisted = (view: "list" | "terrain") => {
-    setHoldingsView(view);
-    try {
-      window.localStorage.setItem(VIEW_STORAGE_KEY, view);
-    } catch {
-      // localStorage 不可用時只保留本次選擇。
-    }
+  const activeView: TabViewMode =
+    activeTab != null
+      ? (tabViews[activeTab.id] ??
+        (activeTab.kind === "holdings" ? legacyHoldingsView : "list"))
+      : "list";
+  const setActiveViewPersisted = (view: TabViewMode) => {
+    if (activeTab == null) return;
+    const tabId = activeTab.id;
+    setTabViews((prev) => {
+      const next = { ...prev, [tabId]: view };
+      try {
+        window.localStorage.setItem(TAB_VIEW_STORAGE_KEY, JSON.stringify(next));
+        if (activeTab.kind === "holdings")
+          window.localStorage.setItem(VIEW_STORAGE_KEY, view);
+      } catch {
+        // localStorage 不可用時只保留本次選擇。
+      }
+      return next;
+    });
   };
-  const showTerrain = isHoldings && holdingsView === "terrain";
+  const showTerrain = !isNews && activeTab != null && activeView === "terrain";
 
   const sortOptions = sortOptionsFor(isHoldings);
   const storedPref =
@@ -685,42 +723,40 @@ function Overview({
             <span className="min-w-0 truncate text-sm text-[var(--dim)]">{activeTab?.name ?? ""}</span>
           )}
           <div className="flex shrink-0 items-center gap-2">
-            {isHoldings && (
-              <div
-                role="group"
-                aria-label="庫存檢視模式"
-                className="flex overflow-hidden rounded-lg border border-[var(--border)]"
+            <div
+              role="group"
+              aria-label="檢視模式"
+              className="flex overflow-hidden rounded-lg border border-[var(--border)]"
+            >
+              <button
+                type="button"
+                aria-pressed={!showTerrain}
+                onClick={() => setActiveViewPersisted("list")}
+                className={`min-h-9 px-3 text-sm ${
+                  !showTerrain
+                    ? "bg-[var(--accent)] font-medium text-[var(--on-accent)]"
+                    : "bg-[var(--surface)] text-[var(--dim)]"
+                }`}
               >
-                <button
-                  type="button"
-                  aria-pressed={!showTerrain}
-                  onClick={() => setHoldingsViewPersisted("list")}
-                  className={`min-h-9 px-3 text-sm ${
-                    !showTerrain
-                      ? "bg-[var(--accent)] font-medium text-[var(--on-accent)]"
-                      : "bg-[var(--surface)] text-[var(--dim)]"
-                  }`}
-                >
-                  清單
-                </button>
-                <button
-                  type="button"
-                  aria-pressed={showTerrain}
-                  aria-label="3D 持股全景"
-                  onClick={() => {
-                    setOpenCardId(null);
-                    setHoldingsViewPersisted("terrain");
-                  }}
-                  className={`min-h-9 px-3 text-sm ${
-                    showTerrain
-                      ? "bg-[var(--accent)] font-medium text-[var(--on-accent)]"
-                      : "bg-[var(--surface)] text-[var(--dim)]"
-                  }`}
-                >
-                  3D 全景
-                </button>
-              </div>
-            )}
+                清單
+              </button>
+              <button
+                type="button"
+                aria-pressed={showTerrain}
+                aria-label={isHoldings ? "3D 持股全景" : "3D 全景"}
+                onClick={() => {
+                  setOpenCardId(null);
+                  setActiveViewPersisted("terrain");
+                }}
+                className={`min-h-9 px-3 text-sm ${
+                  showTerrain
+                    ? "bg-[var(--accent)] font-medium text-[var(--on-accent)]"
+                    : "bg-[var(--surface)] text-[var(--dim)]"
+                }`}
+              >
+                3D 全景
+              </button>
+            </div>
             {!showTerrain && (
             <button
               type="button"
@@ -821,8 +857,10 @@ function Overview({
             }
           >
           <Terrain3D
+            key={activeTab?.id}
             stocks={displayedStocks}
-            showPnl={showPnl}
+            isHoldings={isHoldings}
+            showPnl={isHoldings && showPnl}
             onSelect={(itemId) =>
               onSelectItem(
                 itemId,
