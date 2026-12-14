@@ -1,6 +1,6 @@
 import { Suspense, lazy, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { RefreshStatusLine, SafeAreaTopScrim, setFailureNoticeText } from "@hatch/space-sdk/client";
+import { SafeAreaTopScrim, setFailureNoticeText } from "@hatch/space-sdk/client";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
 import { api } from "./api";
@@ -9,7 +9,7 @@ import { DetailPage } from "./Detail";
 import { NewsPage, NewsTicker, useNewsRefresh } from "./News";
 import { PullToRefresh } from "./PullToRefresh";
 import { isIntradayRefresh, useQuoteRefreshMs } from "./refresh";
-import { FreshnessLabel } from "./Freshness";
+import { FreshnessLabel, QuoteStatusLine } from "./Freshness";
 import { Switch } from "./Switch";
 import {
 AddByImageModal,
@@ -742,17 +742,10 @@ function Overview({
           </div>
         </div>
 
-        <RefreshStatusLine
+        <QuoteStatusLine
           status={itemsQuery.data?.status}
           mutation={refresh}
-          locale="zh-TW"
-          text={{
-            refreshing: "更新報價中…",
-            updated: "已更新",
-            lastUpdated: "上次更新",
-            failed: "更新失敗，顯示上次的報價",
-            slow: "更新較慢，仍在進行…",
-          }}
+          latestFetchedAt={latestFetchedAt}
           className="mt-1 text-sm text-[var(--dim)]"
         />
         {latestFetchedAt && (
@@ -1389,16 +1382,17 @@ function StockCard({
           }
         }}
         style={{ transform: `translateX(${-offset}px)` }}
-        className={`relative z-10 flex touch-pan-y select-none items-center gap-3 bg-[var(--surface)] px-4 py-3 [-webkit-touch-callout:none] ${isDragSource ? "cursor-grabbing" : "cursor-pointer"} ${
+        className={`relative z-10 flex touch-pan-y select-none items-center gap-2 bg-[var(--surface)] px-3 py-3 [-webkit-touch-callout:none] sm:gap-3 sm:px-4 ${isDragSource ? "cursor-grabbing" : "cursor-pointer"} ${
           dragging ? "" : "transition-transform duration-200 ease-out"
         }`}
       >
         <div className="min-w-0 flex-1">
-          <div className="flex items-baseline gap-2">
-            <span className="min-w-0 truncate text-base font-semibold leading-snug">{stock.name}</span>
-            <span className="shrink-0 font-mono text-sm text-[var(--dim)]">{stock.code}</span>
+          <div className="flex items-baseline gap-1.5 sm:gap-2">
+            <span className="min-w-0 truncate text-[15px] font-semibold leading-snug sm:text-base">{stock.name}</span>
+            <span className="shrink-0 font-mono text-xs text-[var(--dim)] sm:text-sm">{stock.code}</span>
           </div>
-          <div className="mt-0.5 overflow-hidden text-ellipsis whitespace-nowrap text-xs text-[var(--dim)]">
+          {/* 來源行不截斷：小螢幕字級略小、必要時換行，「證交所 MIS」完整可見。 */}
+          <div className="mt-0.5 text-[11px] leading-snug text-[var(--dim)] sm:text-xs">
             {quote ? (
               <>
                 {fmtQuoteTime(quote.quoteTime)}
@@ -1434,10 +1428,10 @@ function StockCard({
               <IntradaySparkline intraday={quote.intraday} prevClose={quote.prevClose} change={quote.change} />
             </div>
             <div className="shrink-0 sm:hidden">
-              <IntradaySparkline intraday={quote.intraday} prevClose={quote.prevClose} change={quote.change} width={64} height={28} />
+              <IntradaySparkline intraday={quote.intraday} prevClose={quote.prevClose} change={quote.change} width={52} height={28} />
             </div>
-            <div className="w-[120px] shrink-0 text-right sm:w-[128px]">
-              <div className={`whitespace-nowrap font-mono text-xl font-bold leading-tight ${trendClass(quote.change)}`}>
+            <div className="w-[112px] shrink-0 text-right sm:w-[128px]">
+              <div className={`whitespace-nowrap font-mono text-lg font-bold leading-tight sm:text-xl ${trendClass(quote.change)}`}>
                 {fmtPrice(quote.price)}
                 <span className="ml-1 align-middle text-[10px] font-normal text-[var(--dim)]">
                   {unitLabel(stock.currency, stock.instrumentType)}

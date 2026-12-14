@@ -136,6 +136,14 @@ export function fmtDateTime(iso: string): string {
   return `${get("month")}/${get("day")} ${get("hour")}:${get("minute")}`;
 }
 
+/** 「MM/DD HH:mm:ss」（Asia/Taipei），報價「已更新」時間用；
+ * 固定台北時區，不隨瀏覽器/裝置時區漂移。 */
+export function fmtDateTimeSec(iso: string): string {
+  const parts = quoteTimeSecFmt.formatToParts(new Date(iso));
+  const get = (t: string) => parts.find((p) => p.type === t)?.value ?? "";
+  return `${get("month")}/${get("day")} ${get("hour")}:${get("minute")}:${get("second")}`;
+}
+
 export function fmtDayLabel(isoDate: string): string {
   // yyyy-mm-dd -> MM/DD
   return `${isoDate.slice(5, 7)}/${isoDate.slice(8, 10)}`;

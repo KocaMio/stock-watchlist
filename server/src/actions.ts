@@ -815,6 +815,12 @@ function overlayMis(base: QuotePayload, mis: MisQuote, symbol: string): QuotePay
   };
   // 分時累積：開盤價點（盤中才開啟 app 也能從開盤畫起）＋本次
   // 正式成交點。試撮/未成交不進分時，舊快照（misIsOlder）不重複寫。
+  // 點的時間用抓取時刻而非最後成交時刻：MIS 揭示本身落後牆鐘
+  // 0–84 秒、冷門股最後成交更可能在數分鐘前，用成交時刻記點會讓
+  // 定時累積的點落在過去、甚至與上一點同桶被去重吃掉，累積出
+  // 缺口（2026-12-14 實測）。抓取時刻的價格就是當下已知最新價，
+  // 每輪累積都確實往右延伸一點；收盤後抓取時刻超出時段會被
+  // appendIntradayPoint 擋下，改記成交時刻補收盤點。
   let result = overlaid;
   if (tradedToday && mis.open != null) {
     result = appendIntradayPoint(
@@ -824,7 +830,16 @@ function overlayMis(base: QuotePayload, mis: MisQuote, symbol: string): QuotePay
     );
   }
   if (mis.price != null && !misIsOlder) {
-    result = appendIntradayPoint(result, mis.quoteTime, mis.price);
+    const nowParts = tzParts(Date.now(), TW_SESSION.timeZone);
+    const inSession =
+      nowParts.date === mis.date &&
+      nowParts.minutes >= TW_SESSION.openMin &&
+      nowParts.minutes <= TW_SESSION.closeMin + 10;
+    result = appendIntradayPoint(
+      result,
+      inSession ? Date.now() : mis.quoteTime,
+      mis.price,
+    );
   }
   return result;
 }
@@ -869,36 +884,54 @@ async function fetchYahooIntraday(
 }
 
 /**
- * 是否需要向 Yahoo 補分時：今日線缺開盤段（第一點晚於開盤 6 分鐘
- * 以上）、今日尚無線但已開盤、或非交易時段但存的不是最近交易日。
- * 節流：盤中缺段每 5 分鐘重試（等 Yahoo 延遲跟上），其餘每小時。
+ * 分時線是否有需要 Yahoo 補齊的缺口：缺開盤段（第一點晚於開盤
+ * 6 分鐘以上）、中段任一間隔超過 8 分鐘（定時累積每 5 分鐘一點，
+ * 超過 8 分鐘代表至少漏了一輪）、或尾段落後已走過時段超過
+ * 8 分鐘。舊版只看開盤段、收盤後只看尾點，2026-12-14 中段缺口
+ * （09:11→09:50、12:19→12:34 等）因此永遠不補；改為整段檢查，
+ * 收盤後也補，Yahoo 5 分 K 當天盤後已有完整今日線可修復。
+ */
+function intradayHasGap(
+  series: IntradaySeries | undefined,
+  session: MarketSession,
+  elapsedEndMin: number,
+): boolean {
+  if (!series || series.points.length === 0) return true;
+  const minutes = series.points.map(([ts]) => tzParts(ts, session.timeZone).minutes);
+  const first = minutes[0] ?? session.openMin;
+  if (first > session.openMin + 6) return true;
+  for (let i = 1; i < minutes.length; i++) {
+    if ((minutes[i] ?? 0) - (minutes[i - 1] ?? 0) > 8) return true;
+  }
+  const last = minutes[minutes.length - 1] ?? session.openMin;
+  return elapsedEndMin - last > 8;
+}
+
+/**
+ * 是否需要向 Yahoo 補分時（見 intradayHasGap）。節流：盤中每
+ * 5 分鐘重試（等 Yahoo 延遲跟上）、收盤後/週末每 10 分鐘；
+ * Yahoo 本身無成交的冷門股補不滿也不會高頻重打。盤前不補
+ * （開盤日未開盤線圖為空，昨天的線今天不顯示）。
  */
 function intradayBackfillDue(payload: QuotePayload): boolean {
   const session = sessionFor(payload.symbol);
   const now = tzParts(Date.now(), session.timeZone);
-  const lastTry = payload.intradayFetchedAt ?? 0;
-  const sinceTry = Date.now() - lastTry;
+  const sinceTry = Date.now() - (payload.intradayFetchedAt ?? 0);
   const series = payload.intraday;
   const isWeekday = now.weekday >= 1 && now.weekday <= 5;
-  if (isWeekday && now.minutes >= session.openMin && now.minutes <= session.closeMin) {
-    // 盤中：今日線缺開盤段才補（已有完整段落就靠 MIS 累積延伸）。
-    const first = series?.date === now.date ? series.points[0] : undefined;
-    const missingEarly =
-      !first || tzParts(first[0], session.timeZone).minutes > session.openMin + 6;
-    return missingEarly && sinceTry > 5 * 60_000;
-  }
-  // 盤前不補（開盤日未開盤線圖為空）；收盤後/週末補最近交易日全日線。
   if (isWeekday && now.minutes < session.openMin) return false;
-  const completeToday =
-    series?.date === now.date &&
-    series.points.length > 0 &&
-    tzParts(series.points[series.points.length - 1]?.[0] ?? 0, session.timeZone).minutes >=
-      session.closeMin - 6;
-  if (completeToday) return false;
-  // 存的線若已是最近一個平日且點數足夠，不必重補。
-  if (series && series.points.length >= 20) {
-    const seriesAgeDays = daysBetween(series.date, now.date);
-    if (seriesAgeDays <= 3 && sinceTry < 3_600_000) return false;
+  if (isWeekday) {
+    // 今日線：盤中以目前時刻為已走過時段的尾端，收盤後以收盤為準。
+    const elapsedEnd = Math.min(now.minutes, session.closeMin);
+    const todaySeries = series?.date === now.date ? series : undefined;
+    if (!intradayHasGap(todaySeries, session, elapsedEnd)) return false;
+    const inSession = now.minutes <= session.closeMin;
+    return sinceTry > (inSession ? 5 : 10) * 60_000;
+  }
+  // 週末：補最近交易日的全日線（顯示「last」狀態那條）。
+  if (series && daysBetween(series.date, now.date) <= 3) {
+    if (!intradayHasGap(series, session, session.closeMin)) return false;
+    return sinceTry > 10 * 60_000;
   }
   return sinceTry > 3_600_000;
 }
@@ -1289,12 +1322,41 @@ async function resolveInput(raw: string, signal: AbortSignal): Promise<ResolvedS
 // ---------------------------------------------------------------------------
 
 async function saveSnapshot(db: Db, payload: QuotePayload) {
+  // 並發刷新（app 每 5 秒輪詢＋定時累積＋詳情）各自以刷新開始時
+  // 載入的舊 payload 為底，後存的會整份覆寫、先存的累積點就此
+  // 消失。存檔前把 DB 現有分時與本次合併（同日取聯集、新日取
+  // 新的），任何一輪刷新都不會吃掉別輪累積的點。
+  const [existingRow] = await db
+    .select()
+    .from(schema.quoteSnapshots)
+    .where(eq(schema.quoteSnapshots.symbol, payload.symbol))
+    .limit(1);
+  let toSave = payload;
+  if (existingRow) {
+    try {
+      const existing = JSON.parse(existingRow.payload) as QuotePayload;
+      toSave = {
+        ...payload,
+        intraday: mergeIntraday(
+          existing.intraday,
+          payload.intraday,
+          sessionFor(payload.symbol),
+        ),
+        intradayFetchedAt: Math.max(
+          existing.intradayFetchedAt ?? 0,
+          payload.intradayFetchedAt ?? 0,
+        ) || undefined,
+      };
+    } catch {
+      // 現有快照損壞：直接覆寫。
+    }
+  }
   await db
     .insert(schema.quoteSnapshots)
-    .values({ symbol: payload.symbol, payload: JSON.stringify(payload), fetchedAt: new Date() })
+    .values({ symbol: toSave.symbol, payload: JSON.stringify(toSave), fetchedAt: new Date() })
     .onConflictDoUpdate({
       target: schema.quoteSnapshots.symbol,
-      set: { payload: JSON.stringify(payload), fetchedAt: new Date() },
+      set: { payload: JSON.stringify(toSave), fetchedAt: new Date() },
     });
 }
 
@@ -1613,7 +1675,7 @@ const quoteSchema = z.object({
 });
 
 // 清單/詳情表頭用的精簡報價：不帶 K 線 bars（每檔 60 餘根是清單
-// 回應的大宗，多檔合計約百餘 KB；K 線與近 20 日改由 getStockBars 在
+// 回應的大宗，多檔時約 130KB；K 線與近 20 日改由 getStockBars 在
 // 切到該分頁時才撈）。spark（近30天收盤）保留給排序。
 const listQuoteSchema = quoteSchema.omit({ bars: true });
 
@@ -2639,6 +2701,11 @@ const HOLDING_ALIASES: Record<string, string[]> = {
   "2330": ["tsmc", "taiwan semiconductor"],
 };
 
+/** 持股中文簡稱（新聞常寫簡稱而非全名），依台股代號對照。 */
+const HOLDING_NAME_VARIANTS: Record<string, string[]> = {
+  "0050": ["台灣50"],
+};
+
 /** 「與我相關」比對：庫存持股名稱/代號/英文別名＋重大主題關鍵字，讀取時現算。 */
 async function relatedMatcher(db: Db): Promise<(item: NewsItem) => { related: boolean; names: string[] }> {
   const tab = await holdingsTab(db);
@@ -2648,7 +2715,9 @@ async function relatedMatcher(db: Db): Promise<(item: NewsItem) => { related: bo
     const lower = text.toLowerCase();
     const names: string[] = [];
     for (const h of holdings) {
-      const nameHit = h.name.length >= 2 && text.includes(h.name);
+      const nameHit =
+        (h.name.length >= 2 && text.includes(h.name)) ||
+        (HOLDING_NAME_VARIANTS[h.code] ?? []).some((v) => text.includes(v));
       const codeHit = new RegExp(`(?<![0-9A-Za-z])${h.code}(?![0-9A-Za-z])`).test(text);
       const aliasHit = (HOLDING_ALIASES[h.code] ?? []).some((a) => lower.includes(a));
       if ((nameHit || codeHit || aliasHit) && !names.includes(h.name)) names.push(h.name);
@@ -3505,7 +3574,7 @@ export const Actions = {
 
   accumulateIntraday: defineAction({
     description:
-      "盤中定時累積分時線：台股/美股交易時段內每 5 分鐘由排程呼叫，刷新所有分頁股票報價並累積當日分時點（沒開 app 也能從開盤累積，盤中開啟即有完整今日線）；非交易時段直接略過。",
+      "盤中定時累積分時線：台股/美股交易時段內每 5 分鐘由排程呼叫，刷新所有分頁股票報價並累積當日分時點（沒開 app 也能從開盤累積，盤中開啟即有完整今日線）；非交易時段只修復分時有缺口的股票（Yahoo 分時補齊，收盤後把當日缺段補滿），無缺口直接略過。",
     request: z.object({}),
     response: z.object({ ok: z.literal(true), refreshed: z.number() }),
     async handler(ctx): Promise<{ ok: true; refreshed: number }> {
@@ -3522,20 +3591,54 @@ export const Actions = {
       };
       const twActive = inSession(TW_SESSION, 2, 10);
       const usActive = inSession(US_SESSION, 2, 10);
-      if (!twActive && !usActive) return { ok: true, refreshed: 0 };
       const tabs = await loadTabs(db);
       const seen = new Set<string>();
-      const items: ItemRow[] = [];
+      const allItems: ItemRow[] = [];
       for (const tab of tabs) {
         if (tab.kind === "news") continue;
         for (const item of await loadItems(db, tab.id)) {
           if (seen.has(item.symbol)) continue;
-          const isTw = sessionFor(item.symbol) === TW_SESSION;
-          if (isTw ? !twActive : !usActive) continue;
           seen.add(item.symbol);
-          items.push(item);
+          allItems.push(item);
         }
       }
+      // 交易時段內的市場：整批刷新累積；非交易時段的市場：只挑
+      // 分時有缺口且補齊節流已到的檔修復（收盤後/週末把缺段補滿，
+      // 無缺口不打任何外部請求）。
+      const activeItems = allItems.filter((item) =>
+        sessionFor(item.symbol) === TW_SESSION ? twActive : usActive,
+      );
+      const inactiveItems = allItems.filter(
+        (item) => !activeItems.includes(item),
+      );
+      let repairItems: ItemRow[] = [];
+      if (inactiveItems.length > 0) {
+        // 修復只在收盤後 4 小時內（週末白天修最近交易日）進行，
+        // 避免 Yahoo 補不滿的冷門股缺口讓排程整夜反覆重打。
+        const inRepairWindow = (session: MarketSession) => {
+          const parts = tzParts(nowMs, session.timeZone);
+          if (parts.weekday >= 1 && parts.weekday <= 5) {
+            return (
+              parts.minutes > session.closeMin &&
+              parts.minutes <= session.closeMin + 240
+            );
+          }
+          return parts.minutes >= session.openMin && parts.minutes <= session.closeMin + 240;
+        };
+        const candidates = inactiveItems.filter((item) =>
+          inRepairWindow(sessionFor(item.symbol)),
+        );
+        if (candidates.length > 0) {
+          const { quotes } = await loadSnapshots(db, {
+            symbols: candidates.map((i) => i.symbol),
+          });
+          repairItems = candidates.filter((item) => {
+            const payload = quotes.get(item.symbol)?.payload;
+            return payload != null && intradayBackfillDue(payload);
+          });
+        }
+      }
+      const items = [...activeItems, ...repairItems];
       if (items.length === 0) return { ok: true, refreshed: 0 };
       await refreshQuotes(ctx, items, true, { backfillIntraday: true }).catch(() => undefined);
       ctx.invalidateQueries();
