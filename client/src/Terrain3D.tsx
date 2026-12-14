@@ -32,6 +32,7 @@ import lighthouseUrl from "./assets/models/lighthouse.glb";
 import channelBuoyUrl from "./assets/models/channel-buoy.glb";
 import ringedPlanetUrl from "./assets/models/ringed-planet.glb";
 import satelliteUrl from "./assets/models/satellite.glb";
+import { MODEL_DATA_B64 } from "./modelsData";
 import { IntradaySparkline } from "./charts";
 import {
 computePnl,
@@ -85,7 +86,7 @@ type VerticalRange,
 // 水母、海馬、鯨魚、海鷗、燈塔、浮標、環行星、衛星）都用
 // vinish.dev 的半寫實現成 3D 模型（CC BY 4.0，來源與授權見
 // assets/models/LICENSES.md，全景角落有署名小字；2026-12-14
-// 覺得先前 CC0 low-poly 跟程序化差不多，換寫實風試試，裝飾同日
+// 先前 CC0 low-poly 跟程序化差不多，換寫實風試試，裝飾同日
 // 晚間跟著換）。模型經 gltf-transform 最佳化（貼圖縮小、裝飾
 // 減面、只留需要的動畫片段、量化），非同步載入、載入前與載入
 // 失敗時用程序化版本墊著不白屏（海龜墊程序化海龜、魚/鳥/燈塔
@@ -93,7 +94,13 @@ type VerticalRange,
 // WebAssembly，Chrome 在 CSP（無 wasm-unsafe-eval）下會擋掉、
 // 全部模型靜默退回程序化版（WebKit 不擋 WASM，所以手機與
 // Muse app 正常、桌面 Chrome 不正常，2026-12-14 查明後把
-// GLB 離線解壓成普通量化 GLB，總量約 2.7MB→4.7MB）。裝飾不
+// GLB 離線解壓成普通量化 GLB，總量約 2.7MB→4.7MB）。解壓後
+// 桌面 Chrome 仍只看到程序化舊模型（同日深夜回報），
+// 網頁版經 tunnel/CSP fetch ./assets/*.glb 這條路不可靠，
+// 因此模型改 gzip＋base64 內嵌在 modelsData.ts（約 3.1MB），
+// 進入 3D 時逐個解碼直接 parse，不經網路/tunnel/快取，
+// 任何瀏覽器都載得到；fetch 原始 .glb 只留作解碼不可用時
+// 的備援。載入進度/失敗顯示在場景左上小牌，不再靜默。裝飾不
 // 投射陰影、共用幾何與材質，數量小而多但效能可控；雲朵維持
 // sprite（同系列只有圖示/講台造型的雲，不適合場景）。
 //
@@ -132,7 +139,8 @@ type VerticalRange,
 // 完整釋放 WebGL 資源與 context（全 app 同時只允許一個 renderer，
 // 建立新的前先釋放殘留舊的，進出多次不耗盡 context 上限）；
 // 桌面預設保守模式啟動（pixelRatio 1、無陰影/MSAA、裝飾減半、
-// 跳過環境貼圖、模型限流延遲載入），穩定後逐步升級解析度；
+// 跳過環境貼圖、模型限流延遲解碼但全部載入換裝），穩定後
+// 逐步升級解析度；
 // context lost 或 FPS 持續過低時逐級降（輕量→保守→最簡）並
 // 重建場景恢復，出事的級記住 7 天；失敗畫面顯示階段診斷
 // （renderer/環境貼圖/場景/模型進度/首次 render/context lost
@@ -357,6 +365,32 @@ const MODEL_URLS: Record<ModelKey, string> = {
   planet: ringedPlanetUrl,
   satellite: satelliteUrl,
 };
+
+/**
+ * 取得模型 GLB 位元組：優先解碼內嵌的 gzip＋base64
+ * （modelsData.ts，不經網路/tunnel/CSP/快取，桌面 Chrome
+ * 也載得到）；內嵌解碼不可用（舊瀏覽器無 DecompressionStream）
+ * 或失敗時，才 fetch 原始 .glb 檔案備援。
+ */
+async function loadModelBytes(key: ModelKey): Promise<ArrayBuffer> {
+  const b64 = MODEL_DATA_B64[key];
+  if (b64 && typeof DecompressionStream !== "undefined") {
+    try {
+      const bin = atob(b64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      const stream = new Blob([bytes])
+        .stream()
+        .pipeThrough(new DecompressionStream("gzip"));
+      return await new Response(stream).arrayBuffer();
+    } catch (err) {
+      console.warn(`[Terrain3D] 內嵌模型解碼失敗，改 fetch 備援：${key}`, err);
+    }
+  }
+  const res = await fetch(MODEL_URLS[key]);
+  if (!res.ok) throw new Error(`模型檔案載入失敗 HTTP ${res.status}`);
+  return res.arrayBuffer();
+}
 
 /** 水下裝飾生物 → 模型代號。 */
 const FISH_MODEL: Record<FishKind, ModelKey> = {
@@ -2380,9 +2414,12 @@ function CardSparkline({
 // pixelRatio 1、無陰影、無 MSAA、裝飾減半、跳過 PMREM 環境
 // 貼圖、模型延遲且限流載入；穩定運行 20 秒後才把 pixelRatio
 // 逐步升到 1.25（不重建場景）。保守模式再中斷就降到最簡模式
-// （pixelRatio 0.75、裝飾再減、只載載具模型）。手機維持完整
-// 模式，中斷/FPS 過低才逐級降。哪一級出過事記在 localStorage
-// （7 天），下次直接從更保守的一級啟動，不必再中斷一次。
+// （pixelRatio 0.75、裝飾再減、模型一次解碼一個但全部載入，
+// 載具先換裝、裝飾隨後）。手機維持完整模式，中斷/FPS 過低
+// 才逐級降。哪一級出過事記在 localStorage（7 天），下次直接
+// 從更保守的一級啟動，不必再中斷一次。storage key 換到 v3：
+// 2026-12-14 深夜桌面 Chrome 連環中斷記下的過度降級（直落
+// 最簡）一併清掉，桌面重新從保守模式啟動。
 type TerrainQuality = "full" | "lite" | "safe" | "minimal";
 const TIER_RANK: Record<TerrainQuality, number> = {
   full: 0,
@@ -2390,7 +2427,7 @@ const TIER_RANK: Record<TerrainQuality, number> = {
   safe: 2,
   minimal: 3,
 };
-const QUALITY_STORAGE_KEY = "gu-piao-kan-pan:terrain3d-quality-v2";
+const QUALITY_STORAGE_KEY = "gu-piao-kan-pan:terrain3d-quality-v3";
 const QUALITY_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 interface QualityRecord {
@@ -2756,6 +2793,15 @@ export function Terrain3D({
   const [selectedId, setSelectedId] = useState<number | null>(null);
   // 現成模型每載入好一個就 +1，觸發資料同步把程序化載具換成模型。
   const [modelsTick, setModelsTick] = useState(0);
+  // 模型載入狀態（場景左上小牌顯示進度/失敗，不再靜默退回
+  // 程序化版讓使用者以為看到舊模型）；全部成功後小牌消失。
+  const [modelStatus, setModelStatus] = useState<{
+    loaded: number;
+    failed: number;
+    total: number;
+  } | null>(null);
+  // 失敗模型的重試入口（場景 effect 註冊，失敗小牌按鈕呼叫）。
+  const modelRetryRef = useRef<(() => void) | null>(null);
   const selectedRef = useRef<number | null>(null);
   const hoveredRef = useRef<number | null>(null);
   const pickActionRef = useRef<(id: number) => void>(() => {});
@@ -3755,35 +3801,34 @@ export function Terrain3D({
         raf: 0,
       };
       sceneRef.current = state;
-      // 現成寫實風模型非同步載入（19 檔共約 4.7MB，普通量化
-      // GLB、不用 meshopt/WASM，理由見檔頭註解）：載入前載具/
-      // 裝飾先用程序化版本顯示，每載好一個就換裝（載具走
-      // modelsTick 同步、裝飾直接 installDecorModel）；真的載入
-      // 失敗才保留程序化版本，不白屏、不擋場景。
+      // 現成寫實風模型非同步載入（19 個普通量化 GLB、不用
+      // meshopt/WASM，位元組 gzip＋base64 內嵌在 modelsData.ts
+      // 直接解碼 parse，理由見檔頭註解）：載入前載具/裝飾先用
+      // 程序化版本顯示，每載好一個就換裝（載具走 modelsTick
+      // 同步、裝飾直接 installDecorModel）；真的載入失敗才保留
+      // 程序化版本，不白屏、不擋場景，失敗數顯示在左上小牌
+      // 並可按重試，不再靜默。
       const modelLoader = new GLTFLoader();
       // 限流載入：19 個模型一次全載會讓貼圖上傳與 shader
       // 編譯擠在同一段時間爆發，桌面 Chrome/ANGLE 曾因此
       // context lost。完整模式同時 4 個、輕量 3 個、保守 2 個
-      // 且等首幀穩定後才開始、最簡 1 個且只載載具模型（裝飾
-      // 維持程序化，貼圖記憶體大減）；分散後每個模型到齊就
-      // 換裝，視覺上只是陸續出現。
-      const VEHICLE_MODEL_KEYS: ModelKey[] = [
-        "shipSailboat",
-        "shipFishing",
-        "shipContainer",
-        "heli",
-        "jet",
-        "rocket",
-        "turtle",
-        "sub",
-        "wreck",
-      ];
-      const modelQueue = (
-        Object.entries(MODEL_URLS) as [ModelKey, string][]
-      )
-        .filter(([key]) => !minimal || VEHICLE_MODEL_KEYS.includes(key))
-        .map(([key, url]) => ({ key, url, attempts: 0 }));
+      // 且等首幀穩定後才開始、最簡 1 個；所有等級都載全部
+      // 19 個（MODEL_URLS 順序載具在前、裝飾在後），保守/
+      // 最簡只是慢一點換裝完成，不讓程序化版變成桌面常態。
+      const modelQueue = (Object.keys(MODEL_URLS) as ModelKey[]).map(
+        (key) => ({ key, attempts: 0 }),
+      );
       diag.modelsTotal = modelQueue.length;
+      const failedModelKeys: ModelKey[] = [];
+      const publishModelStatus = () => {
+        if (disposed) return;
+        setModelStatus({
+          loaded: diag.modelsLoaded,
+          failed: diag.modelsFailed,
+          total: diag.modelsTotal,
+        });
+      };
+      publishModelStatus();
       const modelConcurrency =
         tier === "full" ? 4 : tier === "lite" ? 3 : tier === "safe" ? 2 : 1;
       let modelInFlight = 0;
@@ -3795,11 +3840,17 @@ export function Terrain3D({
         ) {
           const next = modelQueue.shift();
           if (!next) break;
-          const { key, url } = next;
+          const { key } = next;
           modelInFlight += 1;
-          modelLoader.load(
-            url,
-            (gltf) => {
+          void (async () => {
+            try {
+              const bytes = await loadModelBytes(key);
+              const gltf = await new Promise<{
+                scene: THREE.Group;
+                animations: THREE.AnimationClip[];
+              }>((resolve, reject) => {
+                modelLoader.parse(bytes, "", resolve, reject);
+              });
               modelInFlight -= 1;
               // 場景已拆除（離開 3D/重建中）就丟棄結果，不碰已
               // 釋放的 renderer/scene，也不對已卸載元件 setState。
@@ -3815,28 +3866,16 @@ export function Terrain3D({
                 // 單一模型安裝失敗只影響該模型（保留程序化版），
                 // 不擋佇列裡其他模型。
                 diag.modelsFailed += 1;
+                failedModelKeys.push(key);
                 console.warn(`[Terrain3D] 模型安裝失敗：${key}`, err);
               }
-              if (
-                diag.modelsLoaded + diag.modelsFailed >= diag.modelsTotal
-              ) {
-                console.info(
-                  `[Terrain3D] 模型載入完成：成功 ${diag.modelsLoaded}/${diag.modelsTotal}，失敗 ${diag.modelsFailed}`,
-                );
-              }
-              setModelsTick((t) => t + 1);
-              loadNextModel();
-            },
-            undefined,
-            (err) => {
+            } catch (err) {
               modelInFlight -= 1;
               if (disposed) return;
-              // 失敗要留痕跡（以前靜默吞掉，Chrome 上模型全滅
-              // 也看不出原因），並隔一下重試一次（暫時性網路
-              // 失敗不該讓整個場景一直用程序化版）；再失敗才
-              // 保留程序化版本。
-              console.warn(`[Terrain3D] 模型載入失敗：${key} ${url}`, err);
-              if (next.attempts >= 1) diag.modelsFailed += 1;
+              // 失敗要留痕跡並顯示在小牌上（以前靜默吞掉，
+              // Chrome 上模型全滅也看不出原因），隔一下自動
+              // 重試一次；再失敗才保留程序化版本並等手動重試。
+              console.warn(`[Terrain3D] 模型載入失敗：${key}`, err);
               if (next.attempts < 1) {
                 next.attempts += 1;
                 window.setTimeout(() => {
@@ -3844,11 +3883,35 @@ export function Terrain3D({
                   modelQueue.push(next);
                   loadNextModel();
                 }, 1500);
+              } else {
+                diag.modelsFailed += 1;
+                failedModelKeys.push(key);
               }
-              loadNextModel();
-            },
-          );
+            }
+            if (disposed) return;
+            if (
+              diag.modelsLoaded + diag.modelsFailed >= diag.modelsTotal &&
+              modelQueue.length === 0
+            ) {
+              console.info(
+                `[Terrain3D] 模型載入完成：成功 ${diag.modelsLoaded}/${diag.modelsTotal}，失敗 ${diag.modelsFailed}（品質 ${tier}）`,
+              );
+            }
+            publishModelStatus();
+            setModelsTick((t) => t + 1);
+            loadNextModel();
+          })();
         }
+      };
+      // 失敗小牌的「重新載入模型」：把失敗的重新排進佇列，
+      // 不重建場景、不重置鏡頭。
+      modelRetryRef.current = () => {
+        if (disposed || failedModelKeys.length === 0) return;
+        const retryKeys = failedModelKeys.splice(0);
+        diag.modelsFailed = Math.max(0, diag.modelsFailed - retryKeys.length);
+        for (const key of retryKeys) modelQueue.push({ key, attempts: 0 });
+        publishModelStatus();
+        loadNextModel();
       };
       // 保守/最簡模式先讓場景本身渲染穩定，再開始載模型：
       // 若連空場景都中斷，診斷能明確排除模型貼圖嫌疑。
@@ -4461,6 +4524,7 @@ export function Terrain3D({
         // 任何回呼碰已釋放的 context；再釋放場景資源；最後
         // dispose + forceContextLoss 把 context 還給瀏覽器。
         disposed = true;
+        modelRetryRef.current = null;
         window.cancelAnimationFrame(state.raf);
         if (hoverRaf) window.cancelAnimationFrame(hoverRaf);
         if (lostTimer != null) window.clearTimeout(lostTimer);
@@ -4859,6 +4923,36 @@ export function Terrain3D({
         >
           {palette.label} {clockLabel}
         </div>
+        {/* 模型載入狀態：載入中顯示進度、失敗顯示數量與重試，
+            全部換裝完成就消失（不再靜默停在程序化舊模型）。 */}
+        {!failed &&
+          modelStatus &&
+          (modelStatus.loaded + modelStatus.failed < modelStatus.total ||
+            modelStatus.failed > 0) && (
+            <div
+              role="status"
+              className="absolute left-2.5 top-10 flex items-center gap-2 rounded-full border border-white/35 bg-black/45 px-2.5 py-1 text-[11px] font-medium leading-none text-white backdrop-blur-sm"
+            >
+              <span>
+                {modelStatus.failed > 0 &&
+                modelStatus.loaded + modelStatus.failed >= modelStatus.total
+                  ? `${modelStatus.failed} 個模型載入失敗（簡化版顯示）`
+                  : `寫實模型載入中 ${modelStatus.loaded}/${modelStatus.total}`}
+              </span>
+              {modelStatus.failed > 0 &&
+                modelStatus.loaded + modelStatus.failed >=
+                  modelStatus.total && (
+                  <button
+                    type="button"
+                    aria-label="重新載入失敗的模型"
+                    onClick={() => modelRetryRef.current?.()}
+                    className="min-h-6 rounded-full border border-white/50 px-2 py-0.5 text-[11px] font-medium text-white"
+                  >
+                    重新載入模型
+                  </button>
+                )}
+            </div>
+          )}
         {recovering && !failed && (
           <div
             role="status"

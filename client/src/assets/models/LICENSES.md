@@ -92,3 +92,12 @@ pirate-ships、birds、lighthouses 分類在
 2026-12-14 稍早用的是 Kenney（Watercraft/Pirate/Space Kit）
 與 Poly Pizza kazuma 直升機的 CC0 low-poly 模型，覺得跟程序化差不多，換成上述寫實風模型後已刪除。模型載入
 失敗時各載具仍自動退回程序化版本。
+
+## 模型內嵌（2026-12-14 深夜）
+
+19 個 GLB 另以 gzip＋base64 內嵌在 `client/src/modelsData.ts`
+（由 `generate-models-data.mjs` 從本目錄 GLB 產生），Terrain3D
+直接解碼 parse、不經 fetch 載入 .glb 檔案——網頁版 Chrome 經
+tunnel/CSP 載入 ./assets/*.glb 不可靠，模型曾全數靜默退回
+程序化版。更新模型後重跑產生器；GLB 本體保留在本目錄當來源，
+不要加 meshopt 壓縮（WASM 解碼會被 Chrome CSP 擋）。
