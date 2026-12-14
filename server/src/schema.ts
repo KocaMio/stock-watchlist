@@ -85,6 +85,17 @@ export const newsRead = sqliteTable("news_read", {
     .$defaultFn(() => new Date()),
 });
 
+// 產業分類快取：固定單列（id=1），payload 是 { 代號: 產業別代碼 }
+// 對照表 JSON（證交所 t187ap03_L 上市＋櫃買 mopsfin_t187ap03_O
+// 上櫃的產業別，證交所 33 類）。分類很少變動，24 小時才重抓；
+// 抓取失敗保留舊快取。ETF/指數不在公司基本資料裡，讀取時歸
+// 「ETF／其他」。
+export const industryCache = sqliteTable("industry_cache", {
+  id: integer("id").primaryKey(),
+  payload: text("payload").notNull(),
+  fetchedAt: integer("fetched_at", { mode: "timestamp_ms" }).notNull(),
+});
+
 export const chipsSnapshots = sqliteTable("chips_snapshots", {
   code: text("code").primaryKey(),
   // Array of per-day institutional rows (newest first) as JSON text.

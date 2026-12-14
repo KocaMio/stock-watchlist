@@ -1,5 +1,11 @@
 // 股票看盤 actions — 分頁（固定庫存清單＋固定新聞分頁＋自選類分頁）、
-// 即時行情（Yahoo Finance；櫃買指數用櫃買中心官方資料）、三大法人籌碼
+// 即時行情（台股上市/上櫃股票、ETF 與台股指數以證交所 MIS 即時報價為
+// 主來源，批次查詢；歷史 K 線/30 日走勢、美股與 MIS 失敗備援用 Yahoo
+// Finance，櫃買指數歷史用櫃買中心官方資料）、產業分類用證交所
+// 33 類（上市 t187ap03_L＋上櫃 mopsfin_t187ap03_O，24 小時快取，
+// 供 3D 全景主題配件）、清單小線圖是當日分時
+// （MIS 快照盤中每 10 秒累積一點＋定時累積排程保底，Yahoo 分時補齊已走過的
+// 段落；開盤日未開盤時為空、不顯示上次收盤日的線）、三大法人籌碼
 // （TWSE T86，僅上市股票）、新聞 RSS（中央社／科技新報／CNBC／
 // MarketWatch，只顯示標題/摘要/連結，不抓全文）。損益一律用最新價現算，
 // 不存進資料庫；自選類分頁不回傳股數/成本、不顯示損益。widget 只看庫存。
@@ -13,7 +19,7 @@ z,
 type ActionsModule,
 type Ctx,
 } from "@hatch/space-sdk";
-import { asc, eq } from "drizzle-orm";
+import { asc, eq, inArray } from "drizzle-orm";
 import * as schema from "./schema";
 
 function getDb(ctx: Ctx) {
@@ -52,6 +58,31 @@ interface QuotePayload {
   marketCap: number | null;
   quoteTime: number; // epoch ms of the quote itself
   bars: Bar[];
+  // 報價來源：mis=證交所 MIS 即時報價、yahoo=Yahoo Finance、
+  // tpex=櫃買中心官方指數資料。舊快照可能沒有，讀取時視為 null。
+  source?: "mis" | "yahoo" | "tpex";
+  // 盤前試撮價（MIS pz）：只在尚無正式成交（z='-'）時有值，
+  // 僅供顯示標示，不當現價、不進損益/漲跌計算。
+  trialPrice?: number | null;
+  // bars（歷史 K 線）最後向 Yahoo/櫃買中心抓取的台北日期 yyyy-mm-dd；
+  // MIS 疊加時用來判斷歷史是否缺日、是否該重抓，避免每分鐘打 Yahoo。
+  historyDate?: string;
+  // 向 Yahoo 補歷史失敗後的重試時間（epoch ms），避免故障期間每分鐘重打。
+  historyRetryAfter?: number;
+  // 當日分時線（清單小線圖）：date 是市場時區的交易日，points 是
+  // [epoch ms, 價格]、以 10 秒為單位去重（盤中 app 每 5 秒刷新，
+  // 每 10 秒記一點；沒開 app 時靠 5 分鐘定時累積排程保底）。來源：
+  // MIS 快照累積（即時
+  // 延伸）＋Yahoo 5 分 K 補齊開盤後已走過的段落（台股 Yahoo 分時
+  // 延遲明顯，實測開盤 20 分鐘仍無今日點，故只當補齊、不當主來源）。
+  intraday?: IntradaySeries;
+  // 上次向 Yahoo 補分時的時間（epoch ms），節流用。
+  intradayFetchedAt?: number;
+}
+
+interface IntradaySeries {
+  date: string; // yyyy-mm-dd（市場時區：台股台北、美股紐約）
+  points: [number, number][]; // [epoch ms, price]，依時間排序
 }
 
 interface ChipsDay {
@@ -136,6 +167,119 @@ function taipeiDate(epochSec: number): string {
   return taipeiDateFmt.format(new Date(epochSec * 1000));
 }
 
+// ---------------------------------------------------------------------------
+// 當日分時：市場時段定義與分時點累積/合併。
+// 台股 09:00–13:30（台北）、美股 09:30–16:00（紐約，含夏令時間）。
+// ---------------------------------------------------------------------------
+
+interface MarketSession {
+  timeZone: string;
+  openMin: number; // 開盤分鐘數（市場當地時間）
+  closeMin: number;
+}
+
+const TW_SESSION: MarketSession = { timeZone: "Asia/Taipei", openMin: 9 * 60, closeMin: 13 * 60 + 30 };
+const US_SESSION: MarketSession = { timeZone: "America/New_York", openMin: 9 * 60 + 30, closeMin: 16 * 60 };
+
+/** 台股（含台股指數）用台北時段，其餘（美股/美股指數）用紐約時段。 */
+function sessionFor(symbol: string): MarketSession {
+  if (symbol.endsWith(".TW") || symbol.endsWith(".TWO") || symbol in MIS_INDEX_CHANNELS) {
+    return TW_SESSION;
+  }
+  return US_SESSION;
+}
+
+const tzPartsFmtCache = new Map<string, Intl.DateTimeFormat>();
+function tzParts(epochMs: number, timeZone: string): { date: string; minutes: number; weekday: number } {
+  let fmt = tzPartsFmtCache.get(timeZone);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat("en-US", {
+      timeZone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      hourCycle: "h23",
+      weekday: "short",
+    });
+    tzPartsFmtCache.set(timeZone, fmt);
+  }
+  const parts = fmt.formatToParts(new Date(epochMs));
+  const get = (type: string) => parts.find((p) => p.type === type)?.value ?? "";
+  const weekdayMap: Record<string, number> = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
+  return {
+    date: `${get("year")}-${get("month")}-${get("day")}`,
+    minutes: Number(get("hour")) * 60 + Number(get("minute")),
+    weekday: weekdayMap[get("weekday")] ?? 0,
+  };
+}
+
+/** 市場當地日期＋分鐘數 → epoch ms（處理夏令時間偏移）。 */
+function zonedEpochMs(dateIso: string, minutes: number, timeZone: string): number {
+  const [y = 2026, m = 1, d = 1] = dateIso.split("-").map(Number);
+  const guess = Date.UTC(y, m - 1, d, Math.floor(minutes / 60), minutes % 60);
+  // 用猜測時刻在該時區的牆鐘時間反推偏移，迭代一次即足夠（開盤不在
+  // 夏令切換的凌晨時段）。
+  const parts = tzParts(guess, timeZone);
+  const [py = 2026, pm = 1, pd = 1] = parts.date.split("-").map(Number);
+  const wallAsUtc = Date.UTC(py, pm - 1, pd, Math.floor(parts.minutes / 60), parts.minutes % 60);
+  return guess - (wallAsUtc - guess);
+}
+
+/** 分時點正規化：只留時段內（收盤後 10 分鐘內容許最後成交）、
+ * 10 秒去重（同 10 秒桶留最後一點）、排序。盤中每 5 秒刷新，
+ * 線密度為每 10 秒一點；輸出端再降採樣到約 120 點給小線圖。 */
+function normalizeIntradayPoints(
+  points: [number, number][],
+  date: string,
+  session: MarketSession,
+): [number, number][] {
+  const byBucket = new Map<number, [number, number]>();
+  for (const [ts, price] of points) {
+    if (!Number.isFinite(ts) || !Number.isFinite(price) || price <= 0) continue;
+    const parts = tzParts(ts, session.timeZone);
+    if (parts.date !== date) continue;
+    if (parts.minutes < session.openMin || parts.minutes > session.closeMin + 10) continue;
+    byBucket.set(Math.floor(ts / 10_000), [ts, price]);
+  }
+  return [...byBucket.values()].sort((a, b) => a[0] - b[0]);
+}
+
+/**
+ * 合併兩份分時（同一交易日）：override 的點覆蓋同 10 秒桶的 base 點
+ * （MIS 累積點比 Yahoo 補齊點即時，故 MIS 當 override；同 10 秒桶覆蓋）。
+ * 日期不同時取較新的那份（新交易日重新開始）。
+ */
+function mergeIntraday(
+  base: IntradaySeries | undefined,
+  override: IntradaySeries | undefined,
+  session: MarketSession,
+): IntradaySeries | undefined {
+  if (!base) return override;
+  if (!override) return base;
+  if (base.date !== override.date) return base.date > override.date ? base : override;
+  return {
+    date: base.date,
+    points: normalizeIntradayPoints([...base.points, ...override.points], base.date, session),
+  };
+}
+
+/** 把一個成交點累積進 payload 的分時（新交易日自動重置舊線）。 */
+function appendIntradayPoint(
+  payload: QuotePayload,
+  epochMs: number,
+  price: number,
+): QuotePayload {
+  const session = sessionFor(payload.symbol);
+  const parts = tzParts(epochMs, session.timeZone);
+  if (parts.weekday === 0 || parts.weekday === 6) return payload;
+  if (parts.minutes < session.openMin || parts.minutes > session.closeMin + 10) return payload;
+  if (payload.intraday && payload.intraday.date > parts.date) return payload;
+  const series: IntradaySeries = { date: parts.date, points: [[epochMs, price]] };
+  return { ...payload, intraday: mergeIntraday(payload.intraday, series, session) };
+}
+
 function exchangeOf(symbol: string, meta?: YahooMeta): string {
   if (symbol.endsWith(".TWO")) return "TWO";
   if (symbol.endsWith(".TW")) return "TW";
@@ -197,8 +341,21 @@ async function fetchYahooChart(
     marketCap: typeof shares === "number" ? Math.round(shares * price) : null,
     quoteTime: (meta.regularMarketTime ?? Math.floor(Date.now() / 1000)) * 1000,
     bars,
+    source: "yahoo",
+    trialPrice: null,
+    historyDate: taipeiDateFmt.format(new Date()),
   };
-  return { meta, payload };
+  // 分時累積：開盤價點＋最新成交點（Yahoo 台股延遲時 quoteTime 是
+  // 實際成交時間，點落在正確分鐘，仍是有效的歷史點）。
+  const session = sessionFor(symbol);
+  const quoteParts = tzParts(payload.quoteTime, session.timeZone);
+  if (lastBar?.open != null && quoteParts.minutes >= session.openMin) {
+    payload.intraday = {
+      date: quoteParts.date,
+      points: [[zonedEpochMs(quoteParts.date, session.openMin, session.timeZone), lastBar.open]],
+    };
+  }
+  return { meta, payload: appendIntradayPoint(payload, payload.quoteTime, price) };
 }
 
 /** Try .TW (listed) then .TWO (OTC); null when Yahoo knows neither. */
@@ -271,6 +428,9 @@ async function fetchTpexIndex(signal: AbortSignal): Promise<QuotePayload> {
     // 櫃買中心只公布日收盤，報價時間標示該交易日 13:30（台北）。
     quoteTime: new Date(`${last.date}T13:30:00+08:00`).getTime(),
     bars,
+    source: "tpex",
+    trialPrice: null,
+    historyDate: todayIso,
   };
 }
 
@@ -282,6 +442,590 @@ async function fetchQuoteForSymbol(symbol: string, code: string, signal: AbortSi
   const found = await fetchYahooChart(symbol, signal).catch(() => null);
   if (!found) throw new Error(`Yahoo Finance 查無代號 ${symbol}`);
   return found.payload;
+}
+
+// ---------------------------------------------------------------------------
+// 證交所 MIS 即時報價（mis.twse.com.tw）：台股盤中報價主來源。
+// 一次批次查詢多檔（ex_ch 以 | 分隔，單次上限約 50 檔），約 5 秒更新。
+// 欄位：z=最新成交價（盤中無新成交的揭示為 '-'，最後成交在
+// trade.z）、pz=盤前試撮價、y=昨收
+// （除權息日為參考價）、o/h/l=開/高/低（無成交為 '-'）、v=累計成交量
+// （張）、u/w=漲/跌停、d=日期 yyyyMMdd、t=時間、tlong=epoch ms、
+// n=中文簡稱。指數通道：加權 tse_t00、櫃買 otc_o00、金融保險 tse_t17
+// （2026-12-14 實測）。MIS 只給當日報價，歷史 K 線仍靠 Yahoo 快照疊加；
+// MIS 失敗/無資料時整批退回 Yahoo，價格不中斷。
+// ---------------------------------------------------------------------------
+
+interface MisQuote {
+  channel: string; // tse_2330.tw / otc_<code>.tw / tse_t00.tw
+  code: string;
+  name: string;
+  date: string; // yyyy-mm-dd（台北）
+  quoteTime: number; // epoch ms
+  price: number | null; // z，正式成交價
+  trialPrice: number | null; // pz，盤前試撮價
+  prevClose: number | null; // y
+  open: number | null;
+  high: number | null;
+  low: number | null;
+  volumeLots: number | null; // v，張（指數不使用）
+  bestBid: number | null; // b 第一檔買價
+  bestAsk: number | null; // a 第一檔賣價
+}
+
+const MIS_INDEX_CHANNELS: Record<string, string> = {
+  "^TWII": "tse_t00.tw",
+  "^TWOII": "otc_o00.tw",
+  "^TFNI": "tse_t17.tw",
+};
+
+/** symbol → MIS 通道；美股等無 MIS 通道回傳 null。通道大小寫敏感：
+ * 前綴/後綴小寫，代號字母保持原樣（tse_00632R.tw，2026-12-14 實測）。 */
+function misChannelFor(symbol: string, code: string): string | null {
+  const index = MIS_INDEX_CHANNELS[symbol];
+  if (index) return index;
+  if (symbol.endsWith(".TW")) return `tse_${code}.tw`;
+  if (symbol.endsWith(".TWO")) return `otc_${code}.tw`;
+  return null;
+}
+
+interface MisResponse {
+  // trade 是最後一筆成交 {z: 價格, t: 時間}：盤中 z 常為 '-'
+  // （該次揭示只有報價更新、無新成交），最後成交價在 trade.z。
+  msgArray?: Array<
+    Record<string, string | undefined> & { trade?: { z?: string; t?: string } }
+  >;
+  rtcode?: string;
+  rtmessage?: string;
+}
+
+async function fetchMisBatch(
+  channels: string[],
+  signal: AbortSignal,
+): Promise<Map<string, MisQuote>> {
+  const out = new Map<string, MisQuote>();
+  const unique = [...new Set(channels)];
+  for (let i = 0; i < unique.length; i += 50) {
+    signal.throwIfAborted();
+    const chunk = unique.slice(i, i + 50);
+    const url = `https://mis.twse.com.tw/stock/api/getStockInfo.jsp?ex_ch=${chunk.join("|")}&json=1&delay=0`;
+    const res = await fetch(url, {
+      signal,
+      headers: {
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
+        Referer: "https://mis.twse.com.tw/stock/index.jsp",
+        Accept: "application/json",
+      },
+    });
+    if (!res.ok) throw new Error(`證交所 MIS 回應 ${res.status}`);
+    const json = JSON.parse((await res.text()).trim()) as MisResponse;
+    if (json.rtcode !== "0000" || !json.msgArray) {
+      throw new Error(`證交所 MIS 錯誤：${json.rtmessage ?? json.rtcode ?? "未知"}`);
+    }
+    for (const m of json.msgArray) {
+      const code = m.c?.trim();
+      const ex = m.ex?.trim();
+      const ch = m.ch?.trim();
+      // 查無代號時 MIS 回一列空殼（無 c/ex/ch），跳過讓 Yahoo 備援處理。
+      if (!code || !ex || !ch) continue;
+      const d = m.d?.trim() ?? "";
+      const date = /^\d{8}$/.test(d) ? `${d.slice(0, 4)}-${d.slice(4, 6)}-${d.slice(6, 8)}` : "";
+      if (!date) continue;
+      const tlong = Number(m.tlong);
+      const quoteTime =
+        Number.isFinite(tlong) && tlong > 0
+          ? tlong
+          : new Date(`${date}T${m.t?.trim() || "13:30:00"}+08:00`).getTime();
+      const open = parseNumOrNull(m.o);
+      out.set(`${ex}_${ch}`, {
+        channel: `${ex}_${ch}`,
+        code,
+        name: m.n?.trim() ?? "",
+        date,
+        quoteTime,
+        // z='-' 時用最後成交 trade.z（2026-12-14 實測盤中多數
+        // 揭示 z 為 '-'、trade.z 才是最新的成交價；只在今日已
+        // 開盤成交（o 有值）時採用，避免盤前誤用昨日成交、
+        // 吃掉試撮標示）。
+        price: parseNumOrNull(m.z) ?? (open != null ? parseNumOrNull(m.trade?.z) : null),
+        trialPrice: parseNumOrNull(m.pz),
+        prevClose: parseNumOrNull(m.y),
+        open,
+        high: parseNumOrNull(m.h),
+        low: parseNumOrNull(m.l),
+        volumeLots: parseNumOrNull(m.v),
+        bestBid: parseNumOrNull(m.b?.split("_")[0]),
+        bestAsk: parseNumOrNull(m.a?.split("_")[0]),
+      });
+    }
+  }
+  return out;
+}
+
+// MIS 流量保護＋共用快取：逐通道快取 4 秒（官方約 5 秒揭示一次；
+// 快取略短於 client 盤中 5 秒輪詢，確保每輪輪詢都拿到新揭示，
+// 而清單/3D/詳情/多分頁在 4 秒內重疊請求同一批股票時共用同一份，
+// 不因多畫面加倍打官方）。不同批次（清單整批 vs 詳情單檔）只補抓
+// 快取中缺的/過期的通道，已快取的通道不重抓。同一時間只允許一個
+// MIS 請求進行中：後到的請求等它完成後重判快取，多半直接命中。
+// 抓取失敗指數退避（30 秒起、上限 5 分鐘），退避期間直接走 Yahoo
+// 備援且刷新節奏降回 60 秒（見 quoteStaleMs），不硬打。
+const MIS_CACHE_MS = 4_000;
+// channel → { quote（查無代號為 null，避免反覆重抓）, 抓取時刻 }
+const misCache = new Map<string, { quote: MisQuote | null; at: number }>();
+let misBackoffUntil = 0;
+let misFailCount = 0;
+let misInFlight: Promise<void> | null = null;
+
+async function getMisQuotes(
+  channels: string[],
+  signal: AbortSignal,
+): Promise<Map<string, MisQuote>> {
+  const wanted = [...new Set(channels)];
+  if (wanted.length === 0) return new Map();
+  for (;;) {
+    if (Date.now() < misBackoffUntil) return new Map();
+    const now = Date.now();
+    const missing = wanted.filter((c) => {
+      const hit = misCache.get(c);
+      return !hit || now - hit.at >= MIS_CACHE_MS;
+    });
+    if (missing.length === 0) {
+      return new Map(
+        wanted.flatMap((c) => {
+          const hit = misCache.get(c)?.quote;
+          return hit ? [[c, hit] as [string, MisQuote]] : [];
+        }),
+      );
+    }
+    if (misInFlight) {
+      // 已有請求進行中：等它完成（失敗也吞掉，迴圈重判退避/快取）。
+      await misInFlight.catch(() => undefined);
+      continue;
+    }
+    const task = (async () => {
+      try {
+        const fetched = await fetchMisBatch(missing, signal);
+        const at = Date.now();
+        for (const c of missing) {
+          misCache.set(c, { quote: fetched.get(c) ?? null, at });
+        }
+        misFailCount = 0;
+      } catch (err) {
+        misFailCount += 1;
+        misBackoffUntil = Date.now() + Math.min(300_000, 30_000 * 2 ** (misFailCount - 1));
+        throw err;
+      } finally {
+        misInFlight = null;
+      }
+    })();
+    misInFlight = task;
+    await task; // 失敗往上拋，呼叫端整批退 Yahoo（既有行為）
+  }
+}
+
+const taipeiTimeFmt = new Intl.DateTimeFormat("en-GB", {
+  timeZone: "Asia/Taipei",
+  hour: "2-digit",
+  minute: "2-digit",
+  hourCycle: "h23",
+});
+
+/** 台北目前分鐘數（0–1439），判斷盤前/盤中/假日用。 */
+function taipeiMinutesOfDay(): number {
+  const parts = taipeiTimeFmt.formatToParts(new Date());
+  const hour = Number(parts.find((p) => p.type === "hour")?.value ?? 0);
+  const minute = Number(parts.find((p) => p.type === "minute")?.value ?? 0);
+  return hour * 60 + minute;
+}
+
+type MisMarketState = "early" | "preopen" | "trading" | "holiday" | "unknown";
+
+/**
+ * 用加權指數通道（每批固定附帶）判斷市場狀態，避免假日/清晨把
+ * 「尚無成交」誤讀成平盤、洗掉上一交易日的漲跌：
+ * - early：交易日 08:30 前（試撮未開始），不疊加無成交的 MIS。
+ * - preopen：08:30–09:00 試撮，現價=昨收（平盤）＋試撮價標示。
+ * - trading：指數已有成交（含盤後，指數留收盤價）。
+ * - holiday：09:00 後指數仍無成交（假日/休市），整批不疊加，
+ *   退回 Yahoo/快照顯示上一交易日。
+ * - unknown：指數通道無資料（週末指數日期為上一交易日等），
+ *   只疊加有正式成交價的 MIS 列。
+ */
+function misMarketState(mis: Map<string, MisQuote>): MisMarketState {
+  const t00 = mis.get("tse_t00.tw");
+  if (!t00) return "unknown";
+  const todayIso = taipeiDateFmt.format(new Date());
+  if (t00.date < todayIso) return "unknown"; // 週末/連假：上一交易日資料
+  if (t00.date > todayIso) return "unknown";
+  if (t00.price != null) return "trading";
+  const minutes = taipeiMinutesOfDay();
+  if (minutes < 8 * 60 + 30) return "early";
+  if (minutes < 9 * 60) return "preopen";
+  return "holiday";
+}
+
+// 最近一次 MIS 批次判定的市場狀態（refreshQuotes 更新）。平日假日
+// （休市）時 MIS 無成交、整批退 Yahoo，若仍以盤中 5 秒節奏刷新會
+// 高頻打 Yahoo，故假日判定後 quoteStaleMs 降回 60 秒。
+let lastMisMarketState: MisMarketState = "unknown";
+
+/**
+ * 台股盤中（含盤前試撮 08:30 起、收盤競價緩衝至 13:35）：平日
+ * 台北時間 08:30–13:35。假日無法由曆法得知，靠 lastMisMarketState
+ * 在第一次刷新後修正。
+ */
+function twIntradayNow(): boolean {
+  const now = tzParts(Date.now(), "Asia/Taipei");
+  if (now.weekday < 1 || now.weekday > 5) return false;
+  return now.minutes >= 8 * 60 + 30 && now.minutes <= 13 * 60 + 35;
+}
+
+/**
+ * 報價快照過期門檻：台股盤中 4 秒（client 每 5 秒輪詢、與 MIS
+ * 約 5 秒揭示對齊，門檻略小於輪詢間隔確保每輪都觸發背景刷新；
+ * MIS 本身有 4 秒逐通道共用快取與失敗退避保護，多畫面共用同一
+ * 份、不加倍請求）；美股（Yahoo 限制較多）、非盤中、MIS 退避中
+ * （走 Yahoo 備援）、假日休市一律 60 秒。
+ */
+function quoteStaleMs(item: { symbol: string; code: string }): number {
+  if (!twIntradayNow()) return 60_000;
+  if (lastMisMarketState === "holiday") return 60_000;
+  if (Date.now() < misBackoffUntil) return 60_000;
+  return misChannelFor(item.symbol, item.code) != null ? 4_000 : 60_000;
+}
+
+/** 這列 MIS 是否可用來疊加報價（見 misMarketState 說明）。 */
+function misUsable(mis: MisQuote, state: MisMarketState): boolean {
+  if (state === "holiday") return false;
+  const todayIso = taipeiDateFmt.format(new Date());
+  if (mis.date > todayIso) return false;
+  if (mis.price != null) return true;
+  // 無正式成交：只有盤前試撮、或盤中尚未成交的個股，才顯示平盤（昨收）。
+  return mis.date === todayIso && (state === "preopen" || state === "trading");
+}
+
+/** 兩個 yyyy-mm-dd 之間（不含兩端）是否有平日，用來偵測歷史缺日。 */
+function hasWeekdayBetween(fromIso: string, toIso: string): boolean {
+  const cursor = new Date(`${fromIso}T12:00:00+08:00`);
+  const end = new Date(`${toIso}T12:00:00+08:00`);
+  cursor.setDate(cursor.getDate() + 1);
+  while (cursor < end) {
+    const dow = cursor.getUTCDay();
+    if (dow >= 1 && dow <= 5) return true;
+    cursor.setDate(cursor.getDate() + 1);
+  }
+  return false;
+}
+
+function daysBetween(fromIso: string, toIso: string): number {
+  const ms = new Date(`${toIso}T12:00:00+08:00`).getTime() - new Date(`${fromIso}T12:00:00+08:00`).getTime();
+  return Math.round(ms / 86_400_000);
+}
+
+/**
+ * 把 MIS 當日報價疊加到既有 payload（歷史 bars/52 週/市值來自
+ * Yahoo 快照）：現價、昨收、開高低、成交量、報價時間換成 MIS，
+ * 今日 bar 就地更新或追加，spark/K 線/30 日走勢因此與現價一致。
+ * 無正式成交時現價=昨收、漲跌 0，試撮價只標示不進計算。
+ */
+function overlayMis(base: QuotePayload, mis: MisQuote, symbol: string): QuotePayload {
+  const isIndex = base.instrumentType === "INDEX" || symbol.startsWith("^");
+  const baseDate = taipeiDateFmt.format(new Date(base.quoteTime));
+  const baseIsToday = baseDate === mis.date;
+  // 上一筆今天已有成交（dayOpen 有值）才算真實現價；平盤占位
+  // （現價=昨收、尚未成交）不能當保留價，否則首筆成交會被吃掉。
+  const baseTradedToday = baseIsToday && base.dayOpen != null;
+  // MIS 負載平衡偶爾回較舊的快照（2026-12-14 實測時間倒退），
+  // 同日高/低/量只進不退，現價也不退回舊快照。
+  const misIsOlder = baseTradedToday && mis.quoteTime < base.quoteTime;
+  const tradedToday = mis.open != null || mis.price != null;
+  let price: number;
+  if (mis.price != null && !misIsOlder) {
+    price = mis.price;
+  } else if (tradedToday && baseTradedToday) {
+    // 盤中 z 偶爾為 '-'（最新 tick 只有報價更新、無成交）：
+    // 保留上一筆已知現價，不退回昨收造成假平盤。
+    price = base.price;
+  } else if (tradedToday && mis.bestBid != null && mis.bestAsk != null) {
+    // 今天第一次抓就遇到 z='-'：以最佳買賣中價估計（誤差在價差內）。
+    price = (mis.bestBid + mis.bestAsk) / 2;
+  } else if (tradedToday && mis.open != null) {
+    price = mis.open;
+  } else {
+    // 盤前試撮/盤中尚未成交：現價=昨收、平盤，試撮價另外標示。
+    price = mis.prevClose ?? base.price;
+  }
+  const dayHigh =
+    mis.high != null && baseIsToday && base.dayHigh != null
+      ? Math.max(mis.high, base.dayHigh)
+      : mis.high;
+  const dayLow =
+    mis.low != null && baseIsToday && base.dayLow != null
+      ? Math.min(mis.low, base.dayLow)
+      : mis.low;
+  const misVolume =
+    !isIndex && mis.volumeLots != null ? Math.round(mis.volumeLots * 1000) : null;
+  const volume = isIndex
+    ? base.volume
+    : misVolume != null && baseIsToday && base.volume != null
+      ? Math.max(misVolume, base.volume)
+      : misVolume;
+  const bars = base.bars.slice();
+  if (tradedToday) {
+    const todayBar: Bar = {
+      date: mis.date,
+      open: mis.open ?? (baseIsToday ? base.dayOpen : null),
+      high: dayHigh,
+      low: dayLow,
+      close: price,
+      volume: isIndex ? null : volume,
+    };
+    const last = bars[bars.length - 1];
+    if (last && last.date === mis.date) bars[bars.length - 1] = todayBar;
+    else if (!last || mis.date > last.date) bars.push(todayBar);
+  }
+  const overlaid: QuotePayload = {
+    ...base,
+    symbol: base.symbol || symbol,
+    price,
+    prevClose: mis.prevClose ?? base.prevClose,
+    dayOpen: mis.open ?? (baseIsToday ? base.dayOpen : null),
+    dayHigh,
+    dayLow,
+    volume,
+    week52High:
+      base.week52High != null && dayHigh != null
+        ? Math.max(base.week52High, dayHigh)
+        : base.week52High,
+    week52Low:
+      base.week52Low != null && dayLow != null
+        ? Math.min(base.week52Low, dayLow)
+        : base.week52Low,
+    // 市值以股數不變推算（舊市值 × 現價/舊價），Yahoo 重抓歷史時校正。
+    marketCap:
+      base.marketCap != null && base.price > 0
+        ? Math.round(base.marketCap * (price / base.price))
+        : base.marketCap,
+    quoteTime: Math.max(mis.quoteTime, baseIsToday ? base.quoteTime : 0),
+    bars: bars.slice(-90),
+    source: "mis",
+    // 試撮價只在盤前由 fetchQuoteWithMis 填入；盤中 pz 是殘留舊值。
+    trialPrice: null,
+  };
+  // 分時累積：開盤價點（盤中才開啟 app 也能從開盤畫起）＋本次
+  // 正式成交點。試撮/未成交不進分時，舊快照（misIsOlder）不重複寫。
+  let result = overlaid;
+  if (tradedToday && mis.open != null) {
+    result = appendIntradayPoint(
+      result,
+      zonedEpochMs(mis.date, TW_SESSION.openMin, TW_SESSION.timeZone),
+      mis.open,
+    );
+  }
+  if (mis.price != null && !misIsOlder) {
+    result = appendIntradayPoint(result, mis.quoteTime, mis.price);
+  }
+  return result;
+}
+
+/**
+ * Yahoo 當日分時（5 分 K，近 5 日取最近一個交易日）補齊用：
+ * 盤中才開啟 app、或定時累積有缺口時，補回開盤後已走過的段落。
+ * 台股 Yahoo 分時延遲明顯（2026-12-14 實測開盤後 20 分鐘仍無今日
+ * 點），所以只當補齊、MIS 累積點優先；美股 Yahoo 分時接近即時。
+ * 櫃買指數 Yahoo 無資料（404），靠 MIS 累積＋開盤點。
+ */
+async function fetchYahooIntraday(
+  symbol: string,
+  signal: AbortSignal,
+): Promise<IntradaySeries | null> {
+  const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?range=5d&interval=5m&includePrePost=false`;
+  const res = await fetch(url, {
+    signal,
+    headers: { "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)" },
+  });
+  if (!res.ok) return null;
+  const json = (await res.json()) as YahooChartResponse;
+  const result = json.chart?.result?.[0];
+  const timestamps = result?.timestamp ?? [];
+  const closes = result?.indicators?.quote?.[0]?.close ?? [];
+  const session = sessionFor(symbol);
+  const byDate = new Map<string, [number, number][]>();
+  timestamps.forEach((ts, i) => {
+    const close = closes[i];
+    if (close == null || !Number.isFinite(close)) return;
+    const epochMs = ts * 1000;
+    const parts = tzParts(epochMs, session.timeZone);
+    if (parts.minutes < session.openMin || parts.minutes > session.closeMin + 10) return;
+    const list = byDate.get(parts.date) ?? [];
+    list.push([epochMs, close]);
+    byDate.set(parts.date, list);
+  });
+  const dates = [...byDate.keys()].sort();
+  const latest = dates[dates.length - 1];
+  if (!latest) return null;
+  return { date: latest, points: normalizeIntradayPoints(byDate.get(latest) ?? [], latest, session) };
+}
+
+/**
+ * 是否需要向 Yahoo 補分時：今日線缺開盤段（第一點晚於開盤 6 分鐘
+ * 以上）、今日尚無線但已開盤、或非交易時段但存的不是最近交易日。
+ * 節流：盤中缺段每 5 分鐘重試（等 Yahoo 延遲跟上），其餘每小時。
+ */
+function intradayBackfillDue(payload: QuotePayload): boolean {
+  const session = sessionFor(payload.symbol);
+  const now = tzParts(Date.now(), session.timeZone);
+  const lastTry = payload.intradayFetchedAt ?? 0;
+  const sinceTry = Date.now() - lastTry;
+  const series = payload.intraday;
+  const isWeekday = now.weekday >= 1 && now.weekday <= 5;
+  if (isWeekday && now.minutes >= session.openMin && now.minutes <= session.closeMin) {
+    // 盤中：今日線缺開盤段才補（已有完整段落就靠 MIS 累積延伸）。
+    const first = series?.date === now.date ? series.points[0] : undefined;
+    const missingEarly =
+      !first || tzParts(first[0], session.timeZone).minutes > session.openMin + 6;
+    return missingEarly && sinceTry > 5 * 60_000;
+  }
+  // 盤前不補（開盤日未開盤線圖為空）；收盤後/週末補最近交易日全日線。
+  if (isWeekday && now.minutes < session.openMin) return false;
+  const completeToday =
+    series?.date === now.date &&
+    series.points.length > 0 &&
+    tzParts(series.points[series.points.length - 1]?.[0] ?? 0, session.timeZone).minutes >=
+      session.closeMin - 6;
+  if (completeToday) return false;
+  // 存的線若已是最近一個平日且點數足夠，不必重補。
+  if (series && series.points.length >= 20) {
+    const seriesAgeDays = daysBetween(series.date, now.date);
+    if (seriesAgeDays <= 3 && sinceTry < 3_600_000) return false;
+  }
+  return sinceTry > 3_600_000;
+}
+
+/** 依需要向 Yahoo 補分時並合併（既有累積點優先）；失敗保留原線。 */
+async function maybeBackfillIntraday(
+  payload: QuotePayload,
+  signal: AbortSignal,
+): Promise<QuotePayload> {
+  if (!intradayBackfillDue(payload)) return payload;
+  const fetched = await fetchYahooIntraday(payload.symbol, signal).catch(() => null);
+  const session = sessionFor(payload.symbol);
+  return {
+    ...payload,
+    intraday: mergeIntraday(fetched ?? undefined, payload.intraday, session),
+    intradayFetchedAt: Date.now(),
+  };
+}
+
+/**
+ * 單一項目的報價：有可用 MIS 時以 MIS 為主（歷史不足/缺日/太舊才
+ * 向 Yahoo 補抓歷史），MIS 不可用或失敗時整支退回 Yahoo/櫃買中心。
+ */
+async function fetchQuoteWithMis(
+  item: { symbol: string; code: string },
+  mis: MisQuote | undefined,
+  state: MisMarketState,
+  existing: QuotePayload | undefined,
+  signal: AbortSignal,
+  opts?: { backfillIntraday?: boolean },
+): Promise<QuotePayload> {
+  // 分時補齊（Yahoo 5 分 K）不擋報價刷新：清單/詳情的即時路徑
+  // 不補（每檔多一次 Yahoo 請求、MIS 故障退 Yahoo 時更慢），只在
+  // 盤中定時累積排程的背景路徑補齊缺段。
+  const finish = (payload: QuotePayload) =>
+    opts?.backfillIntraday ? maybeBackfillIntraday(payload, signal) : Promise.resolve(payload);
+  if (mis && misUsable(mis, state) && mis.prevClose != null) {
+    const todayIso = taipeiDateFmt.format(new Date());
+    const lastBar = existing?.bars[existing.bars.length - 1];
+    const retryBlocked =
+      existing?.historyRetryAfter != null && Date.now() < existing.historyRetryAfter;
+    const historyStale =
+      !retryBlocked &&
+      (!existing ||
+        existing.bars.length < 2 ||
+        !lastBar ||
+        lastBar.date > mis.date ||
+        // 歷史缺了中間的交易日（太久沒開 app），且今天還沒向 Yahoo 補過。
+        (hasWeekdayBetween(lastBar.date, mis.date) && existing.historyDate !== todayIso) ||
+        // 52 週區間/市值/調整後歷史約一週向 Yahoo 校正一次。
+        !existing.historyDate ||
+        daysBetween(existing.historyDate, todayIso) >= 7);
+    let base = existing;
+    let historyFetchFailed = false;
+    if (historyStale) {
+      const fresh = await fetchQuoteForSymbol(item.symbol, item.code, signal).catch(() => null);
+      if (fresh) {
+        // 重抓歷史不能洗掉已累積的分時線。
+        base = {
+          ...fresh,
+          intraday: mergeIntraday(fresh.intraday, existing?.intraday, sessionFor(item.symbol)),
+          intradayFetchedAt: existing?.intradayFetchedAt,
+        };
+      } else historyFetchFailed = true;
+    }
+    if (base) {
+      const overlaid = overlayMis(base, mis, item.symbol);
+      if (state === "preopen" && mis.price == null) overlaid.trialPrice = mis.trialPrice;
+      // Yahoo 補歷史失敗時一小時後再試（MIS 現價照常更新），
+      // 避免 Yahoo 故障期間每分鐘對每檔重打。
+      if (historyFetchFailed) overlaid.historyRetryAfter = Date.now() + 3_600_000;
+      return finish(overlaid);
+    }
+    // 連 Yahoo 都失敗且無快照：用 MIS 當日資料組最小 payload，
+    // 現價/漲跌正確，歷史暫缺（spark/K 線待下次成功補抓）。
+    const isIndex = item.symbol.startsWith("^");
+    const minimal = overlayMis(
+      {
+        symbol: item.symbol,
+        exchange: exchangeOf(item.symbol),
+        currency: "TWD",
+        instrumentType: isIndex ? "INDEX" : /^00/.test(item.code) ? "ETF" : "EQUITY",
+        price:
+          mis.price ??
+          (mis.bestBid != null && mis.bestAsk != null
+            ? (mis.bestBid + mis.bestAsk) / 2
+            : (mis.open ?? mis.prevClose)),
+        prevClose: mis.prevClose,
+        dayOpen: mis.open,
+        dayHigh: mis.high,
+        dayLow: mis.low,
+        volume: null,
+        week52High: null,
+        week52Low: null,
+        marketCap: null,
+        quoteTime: mis.quoteTime,
+        bars: [],
+      },
+      mis,
+      item.symbol,
+    );
+    if (state === "preopen" && mis.price == null) minimal.trialPrice = mis.trialPrice;
+    return finish(minimal);
+  }
+  // MIS 不可用（美股/假日/故障）：Yahoo 報價＋保留既有分時累積，
+  // 再依需要補分時段落。例外：MIS 短暫故障（退避 30 秒起）時
+  // Yahoo 台股延遲約 20 分鐘，直接覆蓋會讓價格倒退 20 分鐘再
+  // 跳回來；既有 MIS 快照是今日已成交且比 Yahoo 新 1 分鐘以上、
+  // 年齡未滿 5 分鐘時，先保留 MIS 價格凍結顯示，等 MIS 恢復
+  // （故障超過 5 分鐘才接受 Yahoo，避免無限凍結）。
+  const fresh = await fetchQuoteForSymbol(item.symbol, item.code, signal);
+  if (
+    existing?.source === "mis" &&
+    existing.dayOpen != null &&
+    taipeiDateFmt.format(new Date(existing.quoteTime)) ===
+      taipeiDateFmt.format(new Date()) &&
+    existing.quoteTime > fresh.quoteTime + 60_000 &&
+    Date.now() - existing.quoteTime < 5 * 60_000
+  ) {
+    return finish(existing);
+  }
+  const merged: QuotePayload = {
+    ...fresh,
+    intraday: mergeIntraday(fresh.intraday, existing?.intraday, sessionFor(item.symbol)),
+    intradayFetchedAt: existing?.intradayFetchedAt,
+  };
+  return finish(merged);
 }
 
 // ---------------------------------------------------------------------------
@@ -321,26 +1065,83 @@ interface TwseT86 {
   data?: string[][];
 }
 
-async function fetchTwseDay(iso: string, signal: AbortSignal): Promise<Map<string, ChipsDay>> {
-  const url = `https://www.twse.com.tw/rwd/zh/fund/T86?date=${yyyymmdd(iso)}&selectType=ALLBUT0999&response=json`;
-  const res = await fetch(url, { signal, headers: { "User-Agent": "Mozilla/5.0" } });
-  if (!res.ok) return new Map();
-  const json = (await res.json()) as TwseT86;
-  if (json.stat !== "OK" || !json.data) return new Map();
-  const map = new Map<string, ChipsDay>();
-  for (const row of json.data) {
-    const code = row[0]?.trim();
-    if (!code) continue;
-    map.set(code, {
-      date: iso,
-      name: row[1]?.trim() ?? "",
-      foreign: parseNum(row[4]) + parseNum(row[7]),
-      trust: parseNum(row[10]),
-      dealer: parseNum(row[11]),
-      total: parseNum(row[18]),
+async function fetchTwseDayRaw(iso: string): Promise<Map<string, ChipsDay>> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 20_000);
+  try {
+    const url = `https://www.twse.com.tw/rwd/zh/fund/T86?date=${yyyymmdd(iso)}&selectType=ALLBUT0999&response=json`;
+    const res = await fetch(url, {
+      signal: controller.signal,
+      headers: { "User-Agent": "Mozilla/5.0" },
     });
+    if (!res.ok) return new Map();
+    const json = (await res.json()) as TwseT86;
+    if (json.stat !== "OK" || !json.data) return new Map();
+    const map = new Map<string, ChipsDay>();
+    for (const row of json.data) {
+      const code = row[0]?.trim();
+      if (!code) continue;
+      map.set(code, {
+        date: iso,
+        name: row[1]?.trim() ?? "",
+        foreign: parseNum(row[4]) + parseNum(row[7]),
+        trust: parseNum(row[10]),
+        dealer: parseNum(row[11]),
+        total: parseNum(row[18]),
+      });
+    }
+    return map;
+  } finally {
+    clearTimeout(timer);
   }
-  return map;
+}
+
+/**
+ * T86 逐日全市場資料的 process 內快取（詳情頁載入慢的主因修復）：
+ * 一天一份約 200KB、實測抓一次約 0.7–0.9 秒，舊版每開一檔詳情
+ * 就循序抓 11 天（約 8–9 秒），預抓相鄰兩檔還各抓一輪。過去
+ * 交易日的資料公布後不再變，快取到 process 結束（上限 24 天份）；
+ * 今天盤中尚無資料（空結果）只快取 10 分鐘，盤後公布後能更新。
+ * 同一天的並發請求共用同一個 promise，不重複打證交所。
+ */
+const t86DayCache = new Map<
+  string,
+  { promise: Promise<Map<string, ChipsDay>>; expiresAt: number }
+>();
+
+function fetchTwseDay(iso: string, signal: AbortSignal): Promise<Map<string, ChipsDay>> {
+  signal.throwIfAborted();
+  const now = Date.now();
+  const cached = t86DayCache.get(iso);
+  if (cached && cached.expiresAt > now) return cached.promise;
+  const promise = fetchTwseDayRaw(iso).then(
+    (map) => {
+      const todayIso = taipeiDateFmt.format(new Date());
+      const entry = t86DayCache.get(iso);
+      if (entry && entry.promise === promise) {
+        // 有資料的過去日期永不過期；空結果（假日/盤中未公布）
+        // 今天只留 10 分鐘、過去日期留 6 小時。
+        entry.expiresAt =
+          map.size > 0 && iso < todayIso
+            ? Number.POSITIVE_INFINITY
+            : Date.now() + (iso === todayIso ? 10 * 60_000 : 6 * 3_600_000);
+      }
+      return map;
+    },
+    (error: unknown) => {
+      // 抓取失敗不快取，下次重試。
+      const entry = t86DayCache.get(iso);
+      if (entry && entry.promise === promise) t86DayCache.delete(iso);
+      throw error;
+    },
+  );
+  t86DayCache.set(iso, { promise, expiresAt: now + 60_000 });
+  if (t86DayCache.size > 24) {
+    // 淘汰最舊的一天（Map 依插入順序）。
+    const oldest = t86DayCache.keys().next().value;
+    if (oldest && oldest !== iso) t86DayCache.delete(oldest);
+  }
+  return promise;
 }
 
 interface TpexDaily {
@@ -362,15 +1163,24 @@ async function fetchTpexNames(iso: string, signal: AbortSignal): Promise<Map<str
   return map;
 }
 
-/** Up to 10 trading days of TWSE institutional data, newest first. */
+/**
+ * Up to 10 trading days of TWSE institutional data, newest first.
+ * 逐日資料走 t86DayCache（跨股票共用）；冷快取時以每批 6 天平行
+ * 抓取（舊版循序 11 天約 8–9 秒，平行後約 2 輪），湊滿 10 個
+ * 交易日就停，不多打證交所。
+ */
 async function fetchChips(code: string, signal: AbortSignal): Promise<ChipsDay[]> {
   signal.throwIfAborted();
+  const weekdays = recentWeekdays(16);
   const days: ChipsDay[] = [];
-  for (const iso of recentWeekdays(16)) {
-    if (days.length >= 10) break;
+  for (let start = 0; start < weekdays.length && days.length < 10; start += 6) {
     signal.throwIfAborted();
-    const hit = (await fetchTwseDay(iso, signal)).get(code);
-    if (hit) days.push(hit);
+    const batch = weekdays.slice(start, start + 6);
+    const maps = await Promise.all(batch.map((iso) => fetchTwseDay(iso, signal)));
+    for (const map of maps) {
+      const hit = map.get(code);
+      if (hit && days.length < 10) days.push(hit);
+    }
   }
   if (days.length === 0) throw new Error(`查無 ${code} 的法人籌碼資料`);
   return days;
@@ -488,15 +1298,52 @@ async function saveSnapshot(db: Db, payload: QuotePayload) {
     });
 }
 
-function refreshQuotes(ctx: Ctx, items: ItemRow[], onlyItems = false) {
+async function refreshQuotes(
+  ctx: Ctx,
+  items: ItemRow[],
+  onlyItems = false,
+  opts?: { backfillIntraday?: boolean },
+) {
   const db = ctx.db<typeof schema>();
+  // 台股報價先一次批次查證交所 MIS（含加權指數通道判斷市場狀態）；
+  // MIS 失敗/退避中就整批走 Yahoo 備援，不中斷更新。
+  const channels = items
+    .map((item) => misChannelFor(item.symbol, item.code))
+    .filter((c): c is string => c != null);
+  let misByChannel = new Map<string, MisQuote>();
+  if (channels.length > 0) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8_000);
+    try {
+      misByChannel = await getMisQuotes([...channels, "tse_t00.tw"], controller.signal);
+    } catch {
+      misByChannel = new Map();
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  const marketState = misMarketState(misByChannel);
+  if (channels.length > 0 && misByChannel.size > 0) lastMisMarketState = marketState;
+  const { quotes: existingQuotes } = await loadSnapshots(db, {
+    symbols: items.map((i) => i.symbol),
+  });
   return refreshEach(ctx, QUOTES_KEY, {
     items,
     onlyItems,
     itemKey: quoteItemKey,
     label: "股價",
     timeoutMs: 240_000,
-    fetch: (item, signal) => fetchQuoteForSymbol(item.symbol, item.code, signal),
+    fetch: (item, signal) => {
+      const channel = misChannelFor(item.symbol, item.code);
+      return fetchQuoteWithMis(
+        item,
+        channel ? misByChannel.get(channel) : undefined,
+        marketState,
+        existingQuotes.get(item.symbol)?.payload,
+        signal,
+        opts,
+      );
+    },
     save: async (item, payload) => {
       await saveSnapshot(db, payload);
       // 台股上市/上櫃判定結果與儲存的 symbol 不同時修正（不影響順序/持股）。
@@ -533,6 +1380,198 @@ function refreshChips(ctx: Ctx, items: ItemRow[], onlyItems = false) {
 }
 
 // ---------------------------------------------------------------------------
+// 產業分類（證交所 33 類）：上市取證交所 OpenAPI 上市公司基本資料
+// t187ap03_L 的「產業別」、上櫃取櫃買 OpenAPI 上櫃公司基本資料
+// mopsfin_t187ap03_O 的 SecuritiesIndustryCode，兩邊代碼同一套。
+// 2026-12-14 實測：上市 1098 家、上櫃 900 家，欄位皆為兩位數代碼。
+// 對照表快取在 industry_cache 單列，24 小時才重抓（分類很少變動）；
+// 單一來源失敗保留該來源舊對照，全部失敗保留舊快取、不擋報價。
+// ETF/指數/美股不在公司基本資料裡，讀取時歸「ETF／其他」。
+// 用途：3D 全景載具的主題配件與選股資訊列、大 widget 徽章。
+// ---------------------------------------------------------------------------
+
+/** 證交所產業別代碼 → 類別名稱（33 類＋上櫃獨有的文化創意/農業科技/電子商務＋存託憑證）。 */
+const INDUSTRY_NAMES: Record<string, string> = {
+  "01": "水泥工業",
+  "02": "食品工業",
+  "03": "塑膠工業",
+  "04": "紡織纖維",
+  "05": "電機機械",
+  "06": "電器電纜",
+  "08": "玻璃陶瓷",
+  "09": "造紙工業",
+  "10": "鋼鐵工業",
+  "11": "橡膠工業",
+  "12": "汽車工業",
+  "14": "建材營造",
+  "15": "航運業",
+  "16": "觀光餐旅",
+  "17": "金融保險",
+  "18": "貿易百貨",
+  "20": "其他業",
+  "21": "化學工業",
+  "22": "生技醫療",
+  "23": "油電燃氣",
+  "24": "半導體業",
+  "25": "電腦及週邊設備",
+  "26": "光電業",
+  "27": "通信網路業",
+  "28": "電子零組件業",
+  "29": "電子通路業",
+  "30": "資訊服務業",
+  "31": "其他電子業",
+  "32": "文化創意業",
+  "33": "農業科技業",
+  "34": "電子商務業",
+  "35": "綠能環保",
+  "36": "數位雲端",
+  "37": "運動休閒",
+  "38": "居家生活",
+  "91": "存託憑證",
+};
+
+const INDUSTRY_CACHE_TTL_MS = 24 * 60 * 60_000;
+const TWSE_COMPANIES_URL = "https://openapi.twse.com.tw/v1/opendata/t187ap03_L";
+const TPEX_COMPANIES_URL = "https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap03_O";
+
+interface IndustryCachePayload {
+  /** 上市：代號 → 產業別代碼 */
+  listed: Record<string, string>;
+  /** 上櫃：代號 → 產業別代碼 */
+  otc: Record<string, string>;
+}
+
+async function fetchIndustrySource(
+  url: string,
+  codeField: string,
+  industryField: string,
+): Promise<Record<string, string>> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 20_000);
+  try {
+    const res = await fetch(url, {
+      signal: controller.signal,
+      headers: {
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
+        Accept: "application/json",
+      },
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data: unknown = await res.json();
+    if (!Array.isArray(data)) throw new Error("公司基本資料格式改變（非陣列）");
+    const map: Record<string, string> = {};
+    for (const entry of data) {
+      if (typeof entry !== "object" || entry == null) continue;
+      const rec = entry as Record<string, unknown>;
+      const code = rec[codeField];
+      const industry = rec[industryField];
+      if (typeof code !== "string" || typeof industry !== "string") continue;
+      const trimmedCode = code.trim();
+      const trimmedIndustry = industry.trim();
+      if (trimmedCode && trimmedIndustry) map[trimmedCode] = trimmedIndustry;
+    }
+    if (Object.keys(map).length === 0) throw new Error("公司基本資料無產業別");
+    return map;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** 重抓產業對照表並寫回快取；單一來源失敗保留該來源舊對照。 */
+async function refreshIndustryMap(
+  db: Db,
+  cached: IndustryCachePayload | null,
+): Promise<IndustryCachePayload> {
+  const [listedResult, otcResult] = await Promise.allSettled([
+    fetchIndustrySource(TWSE_COMPANIES_URL, "公司代號", "產業別"),
+    fetchIndustrySource(TPEX_COMPANIES_URL, "SecuritiesCompanyCode", "SecuritiesIndustryCode"),
+  ]);
+  if (listedResult.status === "rejected" && otcResult.status === "rejected") {
+    return cached ?? { listed: {}, otc: {} };
+  }
+  const payload: IndustryCachePayload = {
+    listed:
+      listedResult.status === "fulfilled" ? listedResult.value : (cached?.listed ?? {}),
+    otc: otcResult.status === "fulfilled" ? otcResult.value : (cached?.otc ?? {}),
+  };
+  await db
+    .insert(schema.industryCache)
+    .values({ id: 1, payload: JSON.stringify(payload), fetchedAt: new Date() })
+    .onConflictDoUpdate({
+      target: schema.industryCache.id,
+      set: { payload: JSON.stringify(payload), fetchedAt: new Date() },
+    })
+    .catch(() => undefined);
+  return payload;
+}
+
+let industryRefreshInFlight: Promise<unknown> | null = null;
+
+/**
+ * 取得產業對照表，永遠不擋報價列表：有快取就先用（分類很少變，
+ * 過期也先回舊表、背景重抓，下次讀取生效）；只有從未抓過（無
+ * 快取）才等第一次抓取。舊版過期時同步等上市＋上櫃兩份大 JSON
+ * （各逾時 20 秒），是清單偶爾整段卡住的原因之一。
+ */
+async function loadIndustryMap(db: Db): Promise<IndustryCachePayload> {
+  let cached: { payload: IndustryCachePayload; fetchedAt: Date } | null = null;
+  try {
+    const [row] = await db.select().from(schema.industryCache).limit(1);
+    if (row) {
+      const parsed = JSON.parse(row.payload) as Partial<IndustryCachePayload>;
+      cached = {
+        payload: { listed: parsed.listed ?? {}, otc: parsed.otc ?? {} },
+        fetchedAt: row.fetchedAt,
+      };
+    }
+  } catch {
+    cached = null;
+  }
+  if (cached) {
+    if (Date.now() - cached.fetchedAt.getTime() >= INDUSTRY_CACHE_TTL_MS) {
+      if (!industryRefreshInFlight) {
+        industryRefreshInFlight = refreshIndustryMap(db, cached.payload)
+          .catch(() => undefined)
+          .finally(() => {
+            industryRefreshInFlight = null;
+          });
+      }
+    }
+    return cached.payload;
+  }
+  return refreshIndustryMap(db, null);
+}
+
+export interface IndustryOut {
+  /** 證交所產業別代碼（"24" 等）；ETF/指數/美股為 "ETF"，查無分類為 null。 */
+  code: string | null;
+  /** 類別名稱（半導體業等）；查無分類為 null。 */
+  name: string | null;
+}
+
+/** 依 symbol 判定產業：上市查 listed、上櫃查 otc，其餘歸 ETF／其他。 */
+function industryFor(
+  item: { code: string; symbol: string },
+  instrumentType: string,
+  map: IndustryCachePayload,
+): IndustryOut {
+  const isTw = item.symbol.endsWith(".TW") || item.symbol.endsWith(".TWO");
+  if (!isTw || instrumentType === "INDEX" || instrumentType === "ETF") {
+    return { code: "ETF", name: "ETF／其他" };
+  }
+  const industryCode = item.symbol.endsWith(".TWO")
+    ? (map.otc[item.code] ?? map.listed[item.code])
+    : (map.listed[item.code] ?? map.otc[item.code]);
+  if (industryCode && INDUSTRY_NAMES[industryCode]) {
+    return { code: industryCode, name: INDUSTRY_NAMES[industryCode] };
+  }
+  // 台股 ETF（00 開頭）不在公司基本資料裡，歸 ETF／其他；
+  // 其餘查無（新上市未入表/抓取失敗）回 null，不亂猜分類。
+  if (/^00/.test(item.code)) return { code: "ETF", name: "ETF／其他" };
+  return { code: null, name: null };
+}
+
+// ---------------------------------------------------------------------------
 // Read models
 // ---------------------------------------------------------------------------
 
@@ -550,11 +1589,33 @@ const quoteSchema = z.object({
   prevClose: z.number().nullable(),
   change: z.number().nullable(),
   changePct: z.number().nullable(),
-  quoteTime: z.string(), // ISO instant
+  quoteTime: z.string(), // ISO instant，報價本身的時間（最後成交）
+  // server 最後向來源抓取這份報價的時間（ISO instant），client
+  // 顯示「X 秒前更新」的新鮮度標示用。
+  fetchedAt: z.string(),
   fromCache: z.boolean(),
+  // 報價來源：mis=證交所 MIS、yahoo=Yahoo Finance、tpex=櫃買中心。
+  source: z.enum(["mis", "yahoo", "tpex"]).nullable(),
+  // 盤前試撮價（尚無正式成交時才有值，僅標示用）。
+  trialPrice: z.number().nullable(),
+  // 近 30 個交易日收盤（排序「近30天漲跌%」用；清單小線圖已改分時）。
   spark: z.array(z.number()),
+  // 當日分時線：state=today 今日走勢、preopen 開盤日未開盤（空線，
+  // 不顯示上次收盤日）、last 非開盤日顯示最近交易日（date 標示）、
+  // none 無資料。points 是 [時段進度 0..1, 價格]，x 以全時段為尺，
+  // 線隨時間往右延伸；基準線用 prevClose。
+  intraday: z.object({
+    state: z.enum(["today", "preopen", "last", "none"]),
+    date: z.string().nullable(),
+    points: z.array(z.tuple([z.number(), z.number()])),
+  }),
   bars: z.array(barSchema),
 });
+
+// 清單/詳情表頭用的精簡報價：不帶 K 線 bars（每檔 60 餘根是清單
+// 回應的大宗，多檔合計約百餘 KB；K 線與近 20 日改由 getStockBars 在
+// 切到該分頁時才撈）。spark（近30天收盤）保留給排序。
+const listQuoteSchema = quoteSchema.omit({ bars: true });
 
 const tabSchema = z.object({
   id: z.number(),
@@ -577,7 +1638,13 @@ const itemRowSchema = z.object({
   costPrice: z.number().nullable(),
   currency: z.string(),
   instrumentType: z.string(),
-  quote: quoteSchema.nullable(),
+  // 證交所 33 類產業分類（3D 主題配件/資訊列用）；ETF/指數/美股
+  // code="ETF"、name="ETF／其他"，查無分類兩者皆 null。
+  industry: z.object({
+    code: z.string().nullable(),
+    name: z.string().nullable(),
+  }),
+  quote: listQuoteSchema.nullable(),
 });
 
 const detailSchema = itemRowSchema.extend({
@@ -589,23 +1656,21 @@ const detailSchema = itemRowSchema.extend({
   week52High: z.number().nullable(),
   week52Low: z.number().nullable(),
   marketCap: z.number().nullable(),
-  // 三大法人籌碼只對台股上市股票顯示；其餘 showChips=false、chips=null。
+  // 三大法人分頁是否顯示（僅台股上市股票）；籌碼資料本身由
+  // getStockChips 在切到該分頁時才撈，不擋詳情首屏。
   showChips: z.boolean(),
-  chips: z
-    .array(
-      z.object({
-        date: z.string(),
-        foreign: z.number(),
-        trust: z.number(),
-        dealer: z.number(),
-        total: z.number(),
-      }),
-    )
-    .nullable(),
-  chipsError: z.string().nullable(),
+});
+
+const chipsDaySchema = z.object({
+  date: z.string(),
+  foreign: z.number(),
+  trust: z.number(),
+  dealer: z.number(),
+  total: z.number(),
 });
 
 type QuoteOut = z.infer<typeof quoteSchema>;
+type ListQuoteOut = z.infer<typeof listQuoteSchema>;
 type ItemOut = z.infer<typeof itemRowSchema>;
 type DetailOut = z.infer<typeof detailSchema>;
 
@@ -618,7 +1683,68 @@ function normalizePayload(p: QuotePayload): QuotePayload {
   };
 }
 
-function toQuoteOut(payload: QuotePayload, fromCache: boolean): QuoteOut {
+/**
+ * 分時顯示狀態判定（讀取時現算，不存 DB）：
+ * - 開盤日未開盤（平日、開盤前）：preopen 空線，絕不顯示上次收盤日。
+ * - 今日已有分時點：today。
+ * - 平日已開盤但尚無今日點（剛開盤未成交/假日/來源延遲）：today
+ *   空線（只有基準線），不拿上一交易日充數。
+ * - 週末：last，顯示最近交易日全日線並標日期。
+ */
+function intradayOut(payload: QuotePayload): QuoteOut["intraday"] {
+  const session = sessionFor(payload.symbol);
+  const now = tzParts(Date.now(), session.timeZone);
+  const series = payload.intraday;
+  const isWeekday = now.weekday >= 1 && now.weekday <= 5;
+  const toPoints = (s: IntradaySeries): [number, number][] => {
+    // x 以 epoch 直接算（秒級精度）：10 秒一點時同分鐘內的點
+    // 不會疊在同一個 x 上。
+    const openEpoch = zonedEpochMs(s.date, session.openMin, session.timeZone);
+    const spanMs = (session.closeMin - session.openMin) * 60_000;
+    const xOf = (ts: number) => Math.min(1, Math.max(0, (ts - openEpoch) / spanMs));
+    let pts = s.points.map(([ts, price]) => [xOf(ts), price] as [number, number]);
+    // 最新報價比最後分時點新時，補上現價點讓線尾跟上現價。
+    if (s.date === now.date) {
+      const quoteParts = tzParts(payload.quoteTime, session.timeZone);
+      const lastTs = s.points[s.points.length - 1]?.[0] ?? 0;
+      if (
+        quoteParts.date === now.date &&
+        quoteParts.minutes >= session.openMin &&
+        payload.quoteTime > lastTs + 10_000
+      ) {
+        pts = [...pts, [xOf(payload.quoteTime), payload.price]];
+      }
+    }
+    // 小線圖寬度有限，降採樣到約 120 點（保留首尾）。
+    if (pts.length > 120) {
+      const stride = Math.ceil(pts.length / 120);
+      const sampled = pts.filter((_, i) => i % stride === 0);
+      const last = pts[pts.length - 1];
+      if (last && sampled[sampled.length - 1] !== last) sampled.push(last);
+      return sampled;
+    }
+    return pts;
+  };
+  if (series && series.date === now.date && series.points.length > 0) {
+    return { state: "today", date: series.date, points: toPoints(series) };
+  }
+  if (isWeekday && now.minutes < session.openMin) {
+    return { state: "preopen", date: now.date, points: [] };
+  }
+  if (isWeekday) {
+    return { state: "today", date: now.date, points: [] };
+  }
+  if (series && series.points.length > 0) {
+    return { state: "last", date: series.date, points: toPoints(series) };
+  }
+  return { state: "none", date: null, points: [] };
+}
+
+function toQuoteOut(
+  payload: QuotePayload,
+  fromCache: boolean,
+  fetchedAtMs: number,
+): ListQuoteOut {
   const change = payload.prevClose != null ? payload.price - payload.prevClose : null;
   return {
     price: payload.price,
@@ -626,17 +1752,45 @@ function toQuoteOut(payload: QuotePayload, fromCache: boolean): QuoteOut {
     change,
     changePct: change != null && payload.prevClose ? (change / payload.prevClose) * 100 : null,
     quoteTime: new Date(payload.quoteTime).toISOString(),
+    fetchedAt: new Date(fetchedAtMs).toISOString(),
     fromCache,
+    source: payload.source ?? null,
+    trialPrice: payload.trialPrice ?? null,
     spark: payload.bars
       .slice(-30)
       .map((b) => b.close)
       .filter((c): c is number => c != null),
-    bars: payload.bars,
+    intraday: intradayOut(payload),
   };
 }
 
-async function loadSnapshots(db: Db) {
-  const quoteRows = await db.select().from(schema.quoteSnapshots);
+/** 完整報價（含 K 線 bars），getDefaultQuote 相容介面用。 */
+function toFullQuoteOut(
+  payload: QuotePayload,
+  fromCache: boolean,
+  fetchedAtMs: number,
+): QuoteOut {
+  return { ...toQuoteOut(payload, fromCache, fetchedAtMs), bars: payload.bars };
+}
+
+/**
+ * 載入報價/籌碼快照。帶 filter 時只載指定的 symbol/code（詳情頁
+ * 只需要一檔，不必把全部快照的 K 線 payload 都讀出來解析）；
+ * filter 有給但某欄缺省＝該類不載。不帶 filter＝全部（舊行為）。
+ */
+async function loadSnapshots(
+  db: Db,
+  filter?: { symbols?: string[]; codes?: string[] },
+) {
+  const quoteRows =
+    filter && !filter.symbols?.length
+      ? []
+      : filter?.symbols
+        ? await db
+            .select()
+            .from(schema.quoteSnapshots)
+            .where(inArray(schema.quoteSnapshots.symbol, filter.symbols))
+        : await db.select().from(schema.quoteSnapshots);
   const quotes = new Map<string, { payload: QuotePayload; fetchedAt: Date }>();
   for (const row of quoteRows) {
     try {
@@ -648,7 +1802,15 @@ async function loadSnapshots(db: Db) {
       // Corrupt snapshot: treat as missing; the next refresh rewrites it.
     }
   }
-  const chipsRows = await db.select().from(schema.chipsSnapshots);
+  const chipsRows =
+    filter && !filter.codes?.length
+      ? []
+      : filter?.codes
+        ? await db
+            .select()
+            .from(schema.chipsSnapshots)
+            .where(inArray(schema.chipsSnapshots.code, filter.codes))
+        : await db.select().from(schema.chipsSnapshots);
   const chips = new Map<string, { days: ChipsDay[]; fetchedAt: Date }>();
   for (const row of chipsRows) {
     try {
@@ -688,8 +1850,11 @@ function toItemOut(
   tab: TabRow,
   snap: { payload: QuotePayload; fetchedAt: Date } | undefined,
   staleCutoff: number,
+  industryMap: IndustryCachePayload,
 ): ItemOut {
   const isHoldings = tab.kind === "holdings";
+  const instrumentType =
+    snap?.payload.instrumentType ?? (item.symbol.startsWith("^") ? "INDEX" : "EQUITY");
   return {
     id: item.id,
     tabId: item.tabId,
@@ -699,41 +1864,127 @@ function toItemOut(
     shares: isHoldings ? item.shares : null,
     costPrice: isHoldings ? item.costPrice : null,
     currency: snap?.payload.currency ?? (item.symbol.endsWith(".TW") || item.symbol.endsWith(".TWO") || item.symbol === "^TWII" || item.symbol === "^TWOII" || item.symbol === "^TFNI" ? "TWD" : "USD"),
-    instrumentType: snap?.payload.instrumentType ?? (item.symbol.startsWith("^") ? "INDEX" : "EQUITY"),
-    quote: snap ? toQuoteOut(snap.payload, snap.fetchedAt.getTime() < staleCutoff) : null,
+    instrumentType,
+    industry: industryFor(item, instrumentType, industryMap),
+    quote: snap
+      ? toQuoteOut(snap.payload, snap.fetchedAt.getTime() < staleCutoff, snap.fetchedAt.getTime())
+      : null,
+  };
+}
+
+/**
+ * 讀分頁項目＋快照組裝回應（不抓外部資料）。stale＝任一快照超過
+ * 其門檻（台股盤中 4 秒、其餘 60 秒，見 quoteStaleMs）或缺快照
+ * （client 收到先渲染、再背景刷新）；missing＝尚無快照的項目
+ * （新加入的股票，讀取端會先同步補抓這幾檔）。
+ */
+async function loadTabItemsOut(
+  ctx: Ctx,
+  tab: TabRow,
+): Promise<{ items: ItemOut[]; stale: boolean; missing: ItemRow[] }> {
+  const db = ctx.db<typeof schema>();
+  const items = await loadItems(db, tab.id);
+  const [{ quotes }, industryMap] = await Promise.all([
+    loadSnapshots(db, { symbols: items.map((i) => i.symbol) }),
+    loadIndustryMap(db),
+  ]);
+  const now = Date.now();
+  const missing = items.filter((item) => !quotes.has(item.symbol));
+  const stale =
+    missing.length > 0 ||
+    items.some(
+      (item) =>
+        (quotes.get(item.symbol)?.fetchedAt.getTime() ?? 0) < now - quoteStaleMs(item),
+    );
+  return {
+    items: items.map((item) =>
+      toItemOut(item, tab, quotes.get(item.symbol), now - quoteStaleMs(item), industryMap),
+    ),
+    stale,
+    missing,
   };
 }
 
 async function itemsOut(ctx: Ctx, tab: TabRow): Promise<ItemOut[]> {
-  const db = ctx.db<typeof schema>();
-  const items = await loadItems(db, tab.id);
-  const { quotes } = await loadSnapshots(db);
-  const staleCutoff = Date.now() - 60_000;
-  return items.map((item) => toItemOut(item, tab, quotes.get(item.symbol), staleCutoff));
+  return (await loadTabItemsOut(ctx, tab)).items;
 }
 
+// 逐檔抓取失敗退避：MIS 故障走 Yahoo 備援時若 Yahoo 也失敗，快照
+// 不更新、stale 永遠成立，盤中 5 秒節奏會反覆重打。失敗的檔
+// 30 秒起指數退避（上限 5 分鐘），成功即清除；force（下拉刷新）
+// 是使用者主動操作，不受退避限制。
+const quoteFailBackoff = new Map<string, { streak: number; until: number }>();
+
 /** 只更新指定分頁（或指定項目）中過期的報價，不一次抓所有分頁。 */
-async function maybeRefreshItems(ctx: Ctx, items: ItemRow[], force: boolean) {
+async function maybeRefreshItems(
+  ctx: Ctx,
+  items: ItemRow[],
+  force: boolean,
+  opts?: { backfillIntraday?: boolean },
+) {
   if (items.length === 0) return;
   const db = ctx.db<typeof schema>();
-  const { quotes } = await loadSnapshots(db);
-  const cutoff = Date.now() - 60_000;
+  const { quotes } = await loadSnapshots(db, { symbols: items.map((i) => i.symbol) });
+  const now = Date.now();
   const stale = items.filter((item) => {
+    if (force) return true;
+    if (now < (quoteFailBackoff.get(item.symbol)?.until ?? 0)) return false;
     const snap = quotes.get(item.symbol);
-    return force || !snap || snap.fetchedAt.getTime() < cutoff;
+    return !snap || snap.fetchedAt.getTime() < now - quoteStaleMs(item);
   });
   if (stale.length === 0) return;
-  await refreshQuotes(ctx, stale, !force).catch(() => undefined);
+  const status = await refreshQuotes(ctx, stale, !force, opts).catch(() => null);
+  if (!status) return;
+  for (const item of stale) {
+    const itemStatus = status.items[quoteItemKey(item)];
+    if (itemStatus?.error) {
+      const streak = (quoteFailBackoff.get(item.symbol)?.streak ?? 0) + 1;
+      quoteFailBackoff.set(item.symbol, {
+        streak,
+        until: Date.now() + Math.min(300_000, 30_000 * 2 ** (streak - 1)),
+      });
+    } else if (itemStatus) {
+      quoteFailBackoff.delete(item.symbol);
+    }
+  }
+}
+
+/**
+ * 籌碼是否需要重抓。三大法人盤後才公布（約 15:30 後），盤中最新
+ * 一份本來就是上一交易日的——舊版判定「最新日期 < 今天就過期」
+ * 讓盤中每開一次詳情都重抓 11 天 T86，是詳情頁慢的主因。
+ * 新判定：先算「現在應該已公布的最新日期」（平日 15:30 前＝上一
+ * 平日、15:30 後＝今天、週末＝上週五）；快照已到該日期就不抓。
+ * 還沒到（例如盤後第一次開）且上次抓取在該日期公布時刻之前才
+ * 重抓；假日公布時刻後抓過仍沒有，就等下一個公布日，不反覆打。
+ */
+function chipsIsStale(
+  snap: { days: ChipsDay[]; fetchedAt: Date } | undefined,
+  nowMs: number,
+): boolean {
+  if (!snap || snap.days.length === 0) return true;
+  const now = tzParts(nowMs, "Asia/Taipei");
+  const publishMin = 15 * 60 + 30;
+  // 應該已公布的最新日期與其公布時刻（台北 15:30）。
+  let expected = now.date;
+  if (now.weekday === 0 || now.weekday === 6 || now.minutes < publishMin) {
+    // 往回找上一個平日。
+    const cursor = new Date(nowMs);
+    do {
+      cursor.setDate(cursor.getDate() - 1);
+    } while ([0, 6].includes(tzParts(cursor.getTime(), "Asia/Taipei").weekday));
+    expected = taipeiDateFmt.format(cursor);
+  }
+  const latest = snap.days[0]?.date ?? "";
+  if (latest >= expected) return false;
+  const publishAt = zonedEpochMs(expected, publishMin, "Asia/Taipei");
+  return snap.fetchedAt.getTime() < publishAt;
 }
 
 async function maybeRefreshChips(ctx: Ctx, item: ItemRow, force: boolean) {
   const db = ctx.db<typeof schema>();
-  const { chips } = await loadSnapshots(db);
-  const snap = chips.get(item.code);
-  const todayIso = taipeiDateFmt.format(new Date());
-  const isStale =
-    force || !snap || (snap.days[0] != null && snap.days[0].date < todayIso);
-  if (!isStale) return;
+  const { chips } = await loadSnapshots(db, { codes: [item.code] });
+  if (!force && !chipsIsStale(chips.get(item.code), Date.now())) return;
   await refreshChips(ctx, [item], true).catch(() => undefined);
 }
 
@@ -755,8 +2006,14 @@ const widgetRowSchema = z.object({
   code: z.string(),
   name: z.string(),
   changePct: z.number().nullable(),
-  // 近 30 天收盤走勢，min-max 正規化到 0..1；資料不足（<2 點）為空陣列。
-  spark: z.array(z.number()),
+  // 證交所產業分類代碼/名稱（大 widget 主題徽章用），同清單列。
+  industry: z.object({
+    code: z.string().nullable(),
+    name: z.string().nullable(),
+  }),
+  // 當日分時走勢：[時段進度 0..1, 以昨收為基準對稱正規化的高度
+  // 0..1（0.5=昨收）]，只給形狀、不帶原始價格；未開盤為空陣列。
+  spark: z.array(z.tuple([z.number(), z.number()])),
   // 市值權重相對值：sqrt(市值/最大市值) 正規化到 0..1，只給大型
   // widget 方塊城市排位置（大的放後排中央），不回傳任何金額；
   // 方塊長度由 client 依漲跌幅計算。
@@ -771,27 +2028,51 @@ const widgetSummarySchema = z.object({
   flatCount: z.number(),
   quoteTime: z.string().nullable(),
   fromCache: z.boolean(),
+  // 分時線狀態（中型 widget 標示用）：today/preopen/last/none＋日期。
+  intradayState: z.enum(["today", "preopen", "last", "none"]),
+  intradayDate: z.string().nullable(),
   rows: z.array(widgetRowSchema),
 });
 type WidgetSummaryOut = z.infer<typeof widgetSummarySchema>;
 
-/** 把近 30 天收盤價正規化到 0..1（只留形狀、不留價格）；全平盤回傳 0.5。 */
-function normalizeSpark(values: number[]): number[] {
-  if (values.length < 2) return [];
-  const min = Math.min(...values);
-  const max = Math.max(...values);
-  if (max === min) return values.map(() => 0.5);
-  return values.map((v) => (v - min) / (max - min));
+/**
+ * 當日分時正規化（widget 用，只留形狀、不留價格）：x 是時段進度，
+ * y 以昨收為中心對稱縮放（0.5=昨收、上漲在上半、下跌在下半）。
+ */
+function normalizeIntraday(
+  intraday: QuoteOut["intraday"],
+  prevClose: number | null,
+): [number, number][] {
+  const points = intraday.points;
+  if (points.length === 0) return [];
+  if (prevClose == null || prevClose <= 0) {
+    const prices = points.map((p) => p[1]);
+    const min = Math.min(...prices);
+    const max = Math.max(...prices);
+    if (max === min) return points.map(([x]) => [x, 0.5]);
+    return points.map(([x, price]) => [x, (price - min) / (max - min)]);
+  }
+  const maxDev = Math.max(...points.map((p) => Math.abs(p[1] - prevClose)), prevClose * 0.001);
+  return points.map(([x, price]) => [
+    x,
+    Math.min(0.98, Math.max(0.02, 0.5 + (price - prevClose) / (2 * maxDev))),
+  ]);
 }
 
 async function buildWidgetSummary(ctx: Ctx): Promise<WidgetSummaryOut> {
   const db = ctx.db<typeof schema>();
   const tab = await holdingsTab(db);
   if (!tab) {
-    return { count: 0, todayPct: null, upCount: 0, downCount: 0, flatCount: 0, quoteTime: null, fromCache: false, rows: [] };
+    return { count: 0, todayPct: null, upCount: 0, downCount: 0, flatCount: 0, quoteTime: null, fromCache: false, intradayState: "none", intradayDate: null, rows: [] };
   }
-  await maybeRefreshItems(ctx, await loadItems(db, tab.id), false);
-  const stocks = await itemsOut(ctx, tab);
+  // 快照先行（盤中排程每 5 分鐘累積、app 開著時盤中 5 秒刷新，
+  // 快照通常夠新）；只有缺快照才同步補抓，不讓 widget 等整批刷新。
+  let out = await loadTabItemsOut(ctx, tab);
+  if (out.missing.length > 0) {
+    await maybeRefreshItems(ctx, out.missing, false);
+    out = await loadTabItemsOut(ctx, tab);
+  }
+  const stocks = out.items;
 
   let prevValue = 0;
   let todayPnl = 0; // 只用來算組合今日% 與排序，不回傳
@@ -802,7 +2083,8 @@ async function buildWidgetSummary(ctx: Ctx): Promise<WidgetSummaryOut> {
     code: string;
     name: string;
     changePct: number | null;
-    spark: number[];
+    industry: IndustryOut;
+    spark: [number, number][];
     contribution: number; // 排序用，不回傳
     marketValue: number; // 只用來算 heightRatio，不回傳
   }
@@ -821,7 +2103,8 @@ async function buildWidgetSummary(ctx: Ctx): Promise<WidgetSummaryOut> {
       code: s.code,
       name: s.name,
       changePct: s.quote.changePct,
-      spark: normalizeSpark(s.quote.spark),
+      industry: s.industry,
+      spark: normalizeIntraday(s.quote.intraday, s.quote.prevClose),
       contribution,
       marketValue: s.quote.price != null ? s.shares * s.quote.price : 0,
     });
@@ -838,10 +2121,13 @@ async function buildWidgetSummary(ctx: Ctx): Promise<WidgetSummaryOut> {
     flatCount: calcs.filter((c) => c.changePct === 0).length,
     quoteTime: latestQuoteTime,
     fromCache,
+    intradayState: stocks.find((s) => s.quote)?.quote?.intraday.state ?? "none",
+    intradayDate: stocks.find((s) => s.quote)?.quote?.intraday.date ?? null,
     rows: calcs.map((c) => ({
       code: c.code,
       name: c.name,
       changePct: c.changePct,
+      industry: c.industry,
       spark: c.spark,
       heightRatio:
         maxMarketValue > 0 ? Math.sqrt(c.marketValue / maxMarketValue) : 0,
@@ -1347,11 +2633,7 @@ const newsResponseSchema = z.object({
 });
 type NewsResponseOut = z.infer<typeof newsResponseSchema>;
 
-/**
- * 持股英文別名範例（英文來源標題用），依台股代號對照。
- * 「與我相關」主要比對資料庫中的持股名稱與代號；此表只補英文別名，
- * 可依自己的需求擴充。
- */
+/** 持股英文別名（英文來源標題用），依台股代號對照。 */
 const HOLDING_ALIASES: Record<string, string[]> = {
   "2317": ["foxconn", "hon hai"],
   "2330": ["tsmc", "taiwan semiconductor"],
@@ -1599,41 +2881,55 @@ export const Actions = {
   }),
 
   listTabItems: defineAction({
-    description: "列出某分頁的全部股票與最新報價（超過 60 秒自動更新該分頁，失敗時回傳快取快照）。",
+    description:
+      "列出某分頁的全部股票與報價快照（立即回傳、不等外部抓取；stale=true 表示快照已過期（台股盤中 4 秒、其餘 60 秒），client 應背景呼叫 refreshTabQuotes（force=false）更新）。",
     request: z.object({ tabId: z.number().int() }),
     response: z.object({
       tab: tabSchema.nullable(),
       items: z.array(itemRowSchema),
+      stale: z.boolean(),
       status: refreshStatusSchema,
     }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const [tab] = await db.select().from(schema.tabs).where(eq(schema.tabs.id, args.tabId)).limit(1);
-      if (!tab) return { tab: null, items: [], status: await refreshStatus(ctx, QUOTES_KEY) };
-      await maybeRefreshItems(ctx, await loadItems(db, tab.id), false);
-      const items = await itemsOut(ctx, tab);
+      if (!tab)
+        return { tab: null, items: [], stale: false, status: await refreshStatus(ctx, QUOTES_KEY) };
+      // 快照先行：有快照就立即回傳（舊版先等整批 MIS/Yahoo 刷新
+      // 才回，清單開啟要等數秒）；只有尚無快照的新股票同步補抓。
+      // 過期快照由 client 背景刷新後重讀，畫面先有資料。
+      let out = await loadTabItemsOut(ctx, tab);
+      if (out.missing.length > 0) {
+        await maybeRefreshItems(ctx, out.missing, false);
+        out = await loadTabItemsOut(ctx, tab);
+      }
       return {
-        tab: { id: tab.id, name: tab.name, kind: tab.kind, sortOrder: tab.sortOrder, hidden: tab.hidden !== 0, itemCount: items.length },
-        items,
+        tab: { id: tab.id, name: tab.name, kind: tab.kind, sortOrder: tab.sortOrder, hidden: tab.hidden !== 0, itemCount: out.items.length },
+        items: out.items,
+        stale: out.stale,
         status: await refreshStatus(ctx, QUOTES_KEY),
       };
     },
   }),
 
   refreshTabQuotes: defineAction({
-    description: "強制重新抓取某分頁全部股票的最新報價。",
-    request: z.object({ tabId: z.number().int() }),
+    description:
+      "重新抓取某分頁股票的最新報價。force=true（預設，下拉刷新）全部重抓；force=false（盤中每 5 秒自動更新）只抓已過期的檔（台股盤中門檻 4 秒、美股與非盤中 60 秒，失敗退避中的檔跳過）。",
+    request: z.object({ tabId: z.number().int(), force: z.boolean().optional() }),
     response: z.object({
       items: z.array(itemRowSchema),
+      stale: z.boolean(),
       status: refreshStatusSchema,
     }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const [tab] = await db.select().from(schema.tabs).where(eq(schema.tabs.id, args.tabId)).limit(1);
       if (!tab) throw new Error("找不到這個分頁");
-      await maybeRefreshItems(ctx, await loadItems(db, tab.id), true);
+      await maybeRefreshItems(ctx, await loadItems(db, tab.id), args.force !== false);
+      const out = await loadTabItemsOut(ctx, tab);
       return {
-        items: await itemsOut(ctx, tab),
+        items: out.items,
+        stale: out.stale,
         status: await refreshStatus(ctx, QUOTES_KEY),
       };
     },
@@ -1641,18 +2937,23 @@ export const Actions = {
 
   // 相容舊介面：庫存清單列表與強制刷新。
   listStocks: defineAction({
-    description: "列出庫存清單全部股票與最新報價（相容舊介面）。",
+    description: "列出庫存清單全部股票與報價快照（相容舊介面；stale=true 時應背景刷新）。",
     request: z.object({}),
     response: z.object({
       stocks: z.array(itemRowSchema),
+      stale: z.boolean(),
       status: refreshStatusSchema,
     }),
     async handler(ctx) {
       const db = ctx.db<typeof schema>();
       const tab = await holdingsTab(db);
-      if (!tab) return { stocks: [], status: await refreshStatus(ctx, QUOTES_KEY) };
-      await maybeRefreshItems(ctx, await loadItems(db, tab.id), false);
-      return { stocks: await itemsOut(ctx, tab), status: await refreshStatus(ctx, QUOTES_KEY) };
+      if (!tab) return { stocks: [], stale: false, status: await refreshStatus(ctx, QUOTES_KEY) };
+      let out = await loadTabItemsOut(ctx, tab);
+      if (out.missing.length > 0) {
+        await maybeRefreshItems(ctx, out.missing, false);
+        out = await loadTabItemsOut(ctx, tab);
+      }
+      return { stocks: out.items, stale: out.stale, status: await refreshStatus(ctx, QUOTES_KEY) };
     },
   }),
 
@@ -1661,19 +2962,21 @@ export const Actions = {
     request: z.object({}),
     response: z.object({
       stocks: z.array(itemRowSchema),
+      stale: z.boolean(),
       status: refreshStatusSchema,
     }),
     async handler(ctx) {
       const db = ctx.db<typeof schema>();
       const tab = await holdingsTab(db);
-      if (!tab) return { stocks: [], status: await refreshStatus(ctx, QUOTES_KEY) };
+      if (!tab) return { stocks: [], stale: false, status: await refreshStatus(ctx, QUOTES_KEY) };
       await maybeRefreshItems(ctx, await loadItems(db, tab.id), true);
-      return { stocks: await itemsOut(ctx, tab), status: await refreshStatus(ctx, QUOTES_KEY) };
+      const out = await loadTabItemsOut(ctx, tab);
+      return { stocks: out.items, stale: out.stale, status: await refreshStatus(ctx, QUOTES_KEY) };
     },
   }),
 
   getWidgetSummary: defineAction({
-    description: "取得 widget 組合摘要（只看庫存清單）：組合今日漲跌%、上漲/下跌家數、依今日影響排序的持股漲跌與近30天正規化折線；不回傳任何金額或個股價格。",
+    description: "取得 widget 組合摘要（只看庫存清單）：組合今日漲跌%、上漲/下跌家數、依今日影響排序的持股漲跌與當日分時正規化折線；不回傳任何金額或個股價格。",
     request: z.object({}),
     response: widgetSummarySchema,
     async handler(ctx): Promise<WidgetSummaryOut> {
@@ -1697,7 +3000,16 @@ export const Actions = {
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), 30_000);
         try {
-          const payload = await fetchTwQuote("2330", controller.signal);
+          const mis = await getMisQuotes(["tse_2330.tw", "tse_t00.tw"], controller.signal).catch(
+            () => new Map<string, MisQuote>(),
+          );
+          const payload = await fetchQuoteWithMis(
+            { symbol: "2330.TW", code: "2330" },
+            mis.get("tse_2330.tw"),
+            misMarketState(mis),
+            snap?.payload,
+            controller.signal,
+          );
           await saveSnapshot(db, payload);
           ({ quotes } = await loadSnapshots(db));
           snap = quotes.get(payload.symbol);
@@ -1710,16 +3022,24 @@ export const Actions = {
       return {
         code: "2330",
         name: "台積電",
-        quote: snap ? toQuoteOut(snap.payload, snap.fetchedAt.getTime() < Date.now() - 60_000) : null,
+        quote: snap
+          ? toFullQuoteOut(
+              snap.payload,
+              snap.fetchedAt.getTime() < Date.now() - 60_000,
+              snap.fetchedAt.getTime(),
+            )
+          : null,
       };
     },
   }),
 
   getStockDetail: defineAction({
-    description: "取得單一分頁項目的完整報價、K 線資料與三大法人籌碼（籌碼僅台股上市股票）。",
+    description:
+      "取得單一分頁項目的詳情表頭與當日行情（現價/分時/開高低/量/52週）；快照先行立即回傳，stale=true 時 client 背景呼叫 refreshStockQuote。K 線與三大法人分開撈（getStockBars/getStockChips）。",
     request: z.object({ itemId: z.number().int() }),
     response: z.object({
       stock: detailSchema.nullable(),
+      stale: z.boolean(),
       status: refreshStatusSchema,
     }),
     async handler(ctx, args) {
@@ -1729,19 +3049,24 @@ export const Actions = {
         .from(schema.tabItems)
         .where(eq(schema.tabItems.id, args.itemId))
         .limit(1);
-      if (!item) return { stock: null, status: await refreshStatus(ctx, QUOTES_KEY) };
+      if (!item) return { stock: null, stale: false, status: await refreshStatus(ctx, QUOTES_KEY) };
       const [tab] = await db.select().from(schema.tabs).where(eq(schema.tabs.id, item.tabId)).limit(1);
-      if (!tab) return { stock: null, status: await refreshStatus(ctx, QUOTES_KEY) };
+      if (!tab) return { stock: null, stale: false, status: await refreshStatus(ctx, QUOTES_KEY) };
 
-      await maybeRefreshItems(ctx, [item], false);
+      // 表頭只撈當日資料：不抓籌碼、不帶 K 線；有快照立即回傳，
+      // 過期由 client 背景刷新單檔後重讀。只有尚無快照才同步補抓。
       const showChips = chipsApplicable(item, undefined);
-      if (showChips) await maybeRefreshChips(ctx, item, false);
-
-      const { quotes, chips } = await loadSnapshots(db);
+      let [{ quotes }, industryMap] = await Promise.all([
+        loadSnapshots(db, { symbols: [item.symbol] }),
+        loadIndustryMap(db),
+      ]);
+      if (!quotes.has(item.symbol)) {
+        await maybeRefreshItems(ctx, [item], false);
+        ({ quotes } = await loadSnapshots(db, { symbols: [item.symbol] }));
+      }
       const snap = quotes.get(item.symbol);
-      const base = toItemOut(item, tab, snap, Date.now() - 60_000);
-      const chipsSnap = showChips ? chips.get(item.code) : undefined;
-      const chipsStatus = showChips ? await refreshStatus(ctx, CHIPS_KEY) : null;
+      const staleCutoff = Date.now() - quoteStaleMs(item);
+      const base = toItemOut(item, tab, snap, staleCutoff, industryMap);
       const detail: DetailOut = {
         ...base,
         tabKind: tab.kind,
@@ -1753,10 +3078,96 @@ export const Actions = {
         week52Low: snap?.payload.week52Low ?? null,
         marketCap: snap?.payload.marketCap ?? null,
         showChips,
-        chips: chipsSnap?.days ?? null,
-        chipsError: showChips && !chipsSnap ? (chipsStatus?.items[chipsItemKey(item)]?.error ?? null) : null,
       };
-      return { stock: detail, status: await refreshStatus(ctx, QUOTES_KEY) };
+      return {
+        stock: detail,
+        stale: !snap || snap.fetchedAt.getTime() < staleCutoff,
+        status: await refreshStatus(ctx, QUOTES_KEY),
+      };
+    },
+  }),
+
+  refreshStockQuote: defineAction({
+    description:
+      "重新抓取單一分頁項目的最新報價（詳情頁背景更新用）。force=false 只在快照過期時抓（台股盤中門檻 4 秒、其餘 60 秒）；預設強制抓。",
+    request: z.object({ itemId: z.number().int(), force: z.boolean().optional() }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const db = ctx.db<typeof schema>();
+      const [item] = await db
+        .select()
+        .from(schema.tabItems)
+        .where(eq(schema.tabItems.id, args.itemId))
+        .limit(1);
+      if (!item) throw new Error("找不到這支股票");
+      await maybeRefreshItems(ctx, [item], args.force !== false);
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  getStockBars: defineAction({
+    description:
+      "取得單一分頁項目的日 K 線資料（近 3 個月 OHLCV，K 線與近 20 日行情分頁共用）；切到該分頁時才撈，快照先行、stale=true 時背景刷新。",
+    request: z.object({ itemId: z.number().int() }),
+    response: z.object({
+      bars: z.array(barSchema),
+      currency: z.string(),
+      instrumentType: z.string(),
+      stale: z.boolean(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const [item] = await db
+        .select()
+        .from(schema.tabItems)
+        .where(eq(schema.tabItems.id, args.itemId))
+        .limit(1);
+      if (!item) throw new Error("找不到這支股票");
+      let { quotes } = await loadSnapshots(db, { symbols: [item.symbol] });
+      if (!quotes.has(item.symbol)) {
+        await maybeRefreshItems(ctx, [item], false);
+        ({ quotes } = await loadSnapshots(db, { symbols: [item.symbol] }));
+      }
+      const snap = quotes.get(item.symbol);
+      return {
+        bars: snap?.payload.bars ?? [],
+        currency: snap?.payload.currency ?? "TWD",
+        instrumentType:
+          snap?.payload.instrumentType ?? (item.symbol.startsWith("^") ? "INDEX" : "EQUITY"),
+        stale: !snap || snap.fetchedAt.getTime() < Date.now() - 60_000,
+      };
+    },
+  }),
+
+  getStockChips: defineAction({
+    description:
+      "取得單一台股上市股票的三大法人籌碼（近 10 日買賣超）；切到三大法人分頁時才撈，盤後公布後才重抓。",
+    request: z.object({ itemId: z.number().int() }),
+    response: z.object({
+      showChips: z.boolean(),
+      chips: z.array(chipsDaySchema).nullable(),
+      chipsError: z.string().nullable(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const [item] = await db
+        .select()
+        .from(schema.tabItems)
+        .where(eq(schema.tabItems.id, args.itemId))
+        .limit(1);
+      if (!item) throw new Error("找不到這支股票");
+      const showChips = chipsApplicable(item, undefined);
+      if (!showChips) return { showChips: false, chips: null, chipsError: null };
+      await maybeRefreshChips(ctx, item, false);
+      const { chips } = await loadSnapshots(db, { codes: [item.code] });
+      const snap = chips.get(item.code);
+      const chipsStatus = snap ? null : await refreshStatus(ctx, CHIPS_KEY);
+      return {
+        showChips: true,
+        chips: snap?.days ?? null,
+        chipsError: snap ? null : (chipsStatus?.items[chipsItemKey(item)]?.error ?? null),
+      };
     },
   }),
 
@@ -2059,7 +3470,18 @@ export const Actions = {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 120_000);
       try {
-        const payload = await fetchTwQuote("2330", controller.signal);
+        // 盤後排程：MIS 收盤報價疊加既有快照（歷史缺日/太舊才向 Yahoo 補）。
+        const { quotes } = await loadSnapshots(db);
+        const mis = await getMisQuotes(["tse_2330.tw", "tse_t00.tw"], controller.signal).catch(
+          () => new Map<string, MisQuote>(),
+        );
+        const payload = await fetchQuoteWithMis(
+          { symbol: "2330.TW", code: "2330" },
+          mis.get("tse_2330.tw"),
+          misMarketState(mis),
+          quotes.get("2330.TW")?.payload,
+          controller.signal,
+        );
         await saveSnapshot(db, payload);
         const days = await fetchChips("2330", controller.signal).catch(() => null);
         if (days) {
@@ -2078,6 +3500,46 @@ export const Actions = {
       } finally {
         clearTimeout(timer);
       }
+    },
+  }),
+
+  accumulateIntraday: defineAction({
+    description:
+      "盤中定時累積分時線：台股/美股交易時段內每 5 分鐘由排程呼叫，刷新所有分頁股票報價並累積當日分時點（沒開 app 也能從開盤累積，盤中開啟即有完整今日線）；非交易時段直接略過。",
+    request: z.object({}),
+    response: z.object({ ok: z.literal(true), refreshed: z.number() }),
+    async handler(ctx): Promise<{ ok: true; refreshed: number }> {
+      const db = ctx.db<typeof schema>();
+      const nowMs = Date.now();
+      const inSession = (session: MarketSession, leadMin: number, tailMin: number) => {
+        const parts = tzParts(nowMs, session.timeZone);
+        return (
+          parts.weekday >= 1 &&
+          parts.weekday <= 5 &&
+          parts.minutes >= session.openMin - leadMin &&
+          parts.minutes <= session.closeMin + tailMin
+        );
+      };
+      const twActive = inSession(TW_SESSION, 2, 10);
+      const usActive = inSession(US_SESSION, 2, 10);
+      if (!twActive && !usActive) return { ok: true, refreshed: 0 };
+      const tabs = await loadTabs(db);
+      const seen = new Set<string>();
+      const items: ItemRow[] = [];
+      for (const tab of tabs) {
+        if (tab.kind === "news") continue;
+        for (const item of await loadItems(db, tab.id)) {
+          if (seen.has(item.symbol)) continue;
+          const isTw = sessionFor(item.symbol) === TW_SESSION;
+          if (isTw ? !twActive : !usActive) continue;
+          seen.add(item.symbol);
+          items.push(item);
+        }
+      }
+      if (items.length === 0) return { ok: true, refreshed: 0 };
+      await refreshQuotes(ctx, items, true, { backfillIntraday: true }).catch(() => undefined);
+      ctx.invalidateQueries();
+      return { ok: true, refreshed: items.length };
     },
   }),
 } satisfies ActionsModule;

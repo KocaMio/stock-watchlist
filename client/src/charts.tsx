@@ -19,33 +19,60 @@ type ChipsDay,
 } from "./format";
 
 // ---------------------------------------------------------------------------
-// Sparkline（總覽列上的 30 天小線圖）
+// IntradaySparkline（清單列上的當日分時小線圖）
+// x 以全時段為尺（開盤在最左、收盤在最右），線隨時間往右延伸；
+// 虛線是昨收基準。開盤日未開盤顯示空線＋「未開盤」，不畫上次
+// 收盤日的線；非開盤日顯示最近交易日並標日期。
 // ---------------------------------------------------------------------------
 
-export function Sparkline({
-  values,
+export interface IntradayData {
+  state: "today" | "preopen" | "last" | "none";
+  date: string | null;
+  points: [number, number][]; // [時段進度 0..1, 價格]
+}
+
+export function IntradaySparkline({
+  intraday,
+  prevClose,
   change,
   width = 96,
   height = 32,
 }: {
-  values: number[];
+  intraday: IntradayData;
+  prevClose: number | null;
   change: number | null;
   width?: number;
   height?: number;
 }) {
-  const points = useMemo(() => {
-    if (values.length < 2) return "";
-    const min = Math.min(...values);
-    const max = Math.max(...values);
-    const span = max - min || 1;
-    const stepX = width / (values.length - 1);
-    return values
-      .map((v, i) => `${(i * stepX).toFixed(1)},${(height - 3 - ((v - min) / span) * (height - 6)).toFixed(1)}`)
-      .join(" ");
-  }, [values, width, height]);
-  if (!points) return <div style={{ width, height }} aria-hidden="true" />;
+  const areaId = useMemo(() => `intra-${Math.random().toString(36).slice(2, 8)}`, []);
+  const model = useMemo(() => {
+    const points = intraday.points;
+    if (points.length === 0) return null;
+    const prices = points.map((p) => p[1]);
+    if (prevClose != null) prices.push(prevClose);
+    const min = Math.min(...prices);
+    const max = Math.max(...prices);
+    const span = max - min || Math.abs(max) * 0.01 || 1;
+    const pad = span * 0.12;
+    const y = (price: number) =>
+      height - 3 - ((price - (min - pad)) / (span + pad * 2)) * (height - 6);
+    const coords = points.map(([x, price]) => [x * width, y(price)] as [number, number]);
+    return {
+      coords,
+      baselineY: prevClose != null ? y(prevClose) : null,
+    };
+  }, [intraday, prevClose, width, height]);
+
   const color = trendColor(change);
-  const areaId = useMemo(() => `spark-${Math.random().toString(36).slice(2, 8)}`, []);
+  const baselineY = model?.baselineY ?? height / 2;
+  const line = model?.coords.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(" ") ?? "";
+  const first = model?.coords[0];
+  const last = model?.coords[model.coords.length - 1];
+  const dateLabel =
+    intraday.state === "last" && intraday.date
+      ? intraday.date.slice(5).replace("-", "/")
+      : null;
+
   return (
     <svg width={width} height={height} aria-hidden="true" className="shrink-0">
       <defs>
@@ -54,9 +81,362 @@ export function Sparkline({
           <stop offset="100%" stopColor={color} stopOpacity="0" />
         </linearGradient>
       </defs>
-      <polygon points={`0,${height} ${points} ${width},${height}`} fill={`url(#${areaId})`} stroke="none" />
-      <polyline points={points} fill="none" stroke={color} strokeWidth="1.5" strokeLinejoin="round" />
+      {/* 昨收基準虛線 */}
+      <line
+        x1={0}
+        x2={width}
+        y1={baselineY}
+        y2={baselineY}
+        stroke="var(--dim)"
+        strokeWidth="1"
+        strokeDasharray="3 3"
+        opacity="0.55"
+      />
+      {model && first && last && (
+        <>
+          <polygon
+            points={`${first[0].toFixed(1)},${height} ${line} ${last[0].toFixed(1)},${height}`}
+            fill={`url(#${areaId})`}
+            stroke="none"
+          />
+          {model.coords.length > 1 && (
+            <polyline
+              points={line}
+              fill="none"
+              stroke={color}
+              strokeWidth="1.5"
+              strokeLinejoin="round"
+              strokeLinecap="round"
+            />
+          )}
+          <circle cx={last[0]} cy={last[1]} r="2" fill={color} />
+        </>
+      )}
+      {intraday.state === "preopen" && (
+        <text
+          x={width / 2}
+          y={height / 2 - 4}
+          textAnchor="middle"
+          fontSize="9"
+          fill="var(--dim)"
+        >
+          未開盤
+        </text>
+      )}
+      {dateLabel && (
+        <text x={1} y={9} fontSize="8.5" fill="var(--dim)">
+          {dateLabel}
+        </text>
+      )}
     </svg>
+  );
+}
+
+/**
+ * 詳情頁今日分時線圖：開盤至今的走勢（與清單小線圖同一份當日
+ * 分時累積，MIS 快照＋Yahoo 補齊，盤中隨報價更新延伸）。
+ * x 以全時段為尺（台股 09:00–13:30、美股 09:30–16:00），虛線
+ * 是昨收基準，線色依漲跌紅/綠，右側價格刻度、底部時間軸；
+ * 點按/拖拉顯示該時點的時間、價格與漲跌%。未開盤顯示空狀態，
+ * 不畫上次收盤日的線；非開盤日顯示最近交易日並標日期。
+ */
+export function IntradayChart({
+  intraday,
+  prevClose,
+  change,
+  market,
+}: {
+  intraday: IntradayData;
+  prevClose: number | null;
+  change: number | null;
+  /** 台股時段 09:00–13:30／美股 09:30–16:00（市場當地時間）。 */
+  market: "tw" | "us";
+}) {
+  const [hover, setHover] = useState<number | null>(null);
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+  const areaId = useMemo(
+    () => `intra-detail-${Math.random().toString(36).slice(2, 8)}`,
+    [],
+  );
+  const W = 720;
+  const H = 252;
+  const padL = 10;
+  const padR = 74;
+  const padT = 16;
+  const padB = 30;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+  const session =
+    market === "tw"
+      ? { openMin: 9 * 60, closeMin: 13 * 60 + 30, ticks: [9 * 60, 10 * 60, 11 * 60, 12 * 60, 13 * 60, 13 * 60 + 30] }
+      : { openMin: 9 * 60 + 30, closeMin: 16 * 60, ticks: [9 * 60 + 30, 11 * 60, 12 * 60 + 30, 14 * 60, 15 * 60 + 30, 16 * 60] };
+  const timeLabel = (minutes: number) =>
+    `${String(Math.floor(minutes / 60)).padStart(2, "0")}:${String(minutes % 60).padStart(2, "0")}`;
+
+  const model = useMemo(() => {
+    const points = intraday.points;
+    const prices = points.map((p) => p[1]);
+    if (prevClose != null) prices.push(prevClose);
+    if (prices.length === 0) return null;
+    let min = Math.min(...prices);
+    let max = Math.max(...prices);
+    if (max === min) {
+      const pad = Math.abs(max) * 0.005 || 1;
+      min -= pad;
+      max += pad;
+    } else {
+      const pad = (max - min) * 0.1;
+      min -= pad;
+      max += pad;
+    }
+    const x = (frac: number) => padL + frac * plotW;
+    const y = (price: number) => padT + (1 - (price - min) / (max - min)) * plotH;
+    const coords = points.map(([frac, price]) => [x(frac), y(price)] as [number, number]);
+    return { min, max, x, y, coords };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [intraday, prevClose]);
+
+  const color = trendColor(change);
+  const points = intraday.points;
+  const lastPoint = points[points.length - 1];
+  const hoverPoint = hover != null ? points[hover] : undefined;
+  const hoverCoord = hover != null ? model?.coords[hover] : undefined;
+
+  const pickHover = (clientX: number) => {
+    const rect = wrapRef.current?.getBoundingClientRect();
+    if (!rect || points.length === 0) return;
+    const frac = ((clientX - rect.left) / rect.width) * W;
+    const target = (frac - padL) / plotW;
+    let best = 0;
+    let bestDist = Infinity;
+    points.forEach(([f], i) => {
+      const dist = Math.abs(f - target);
+      if (dist < bestDist) {
+        bestDist = dist;
+        best = i;
+      }
+    });
+    setHover(best);
+  };
+
+  const emptyText =
+    intraday.state === "preopen"
+      ? `未開盤 · ${timeLabel(session.openMin)} 開盤後開始顯示`
+      : intraday.state === "today"
+        ? "尚無今日成交資料"
+        : "尚無分時資料";
+
+  return (
+    <div
+      ref={wrapRef}
+      data-intraday-chart
+      className="touch-pan-y select-none [-webkit-touch-callout:none]"
+      onPointerDown={(e) => pickHover(e.clientX)}
+      onPointerMove={(e) => {
+        if (e.pointerType === "mouse" || e.buttons !== 0) pickHover(e.clientX);
+      }}
+      onPointerLeave={() => setHover(null)}
+    >
+      <svg
+        viewBox={`0 0 ${W} ${H}`}
+        className="block w-full"
+        role="img"
+        aria-label={
+          points.length > 0
+            ? `今日分時走勢，${points.length} 個時點，最新 ${lastPoint ? fmtPrice(lastPoint[1]) : "—"}，昨收 ${fmtPrice(prevClose)}`
+            : `今日分時走勢，${emptyText}`
+        }
+      >
+        <defs>
+          <linearGradient id={areaId} x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor={color} stopOpacity="0.28" />
+            <stop offset="100%" stopColor={color} stopOpacity="0.02" />
+          </linearGradient>
+        </defs>
+        {/* 水平格線＋右側價格刻度 */}
+        {model &&
+          [0, 0.25, 0.5, 0.75, 1].map((f) => {
+            const price = model.min + (model.max - model.min) * f;
+            const yy = model.y(price);
+            return (
+              <g key={f}>
+                <line
+                  x1={padL}
+                  x2={padL + plotW}
+                  y1={yy}
+                  y2={yy}
+                  stroke="var(--border)"
+                  strokeWidth="1"
+                  opacity="0.55"
+                />
+                <text
+                  x={padL + plotW + 8}
+                  y={yy + 4}
+                  fontSize="13"
+                  fill="var(--dim)"
+                  fontFamily="ui-monospace, monospace"
+                >
+                  {fmtPrice(price)}
+                </text>
+              </g>
+            );
+          })}
+        {/* 時間軸 */}
+        {session.ticks.map((minutes) => {
+          const frac =
+            (minutes - session.openMin) / (session.closeMin - session.openMin);
+          const xx = padL + frac * plotW;
+          return (
+            <g key={minutes}>
+              <line
+                x1={xx}
+                x2={xx}
+                y1={padT}
+                y2={padT + plotH}
+                stroke="var(--border)"
+                strokeWidth="1"
+                opacity="0.35"
+              />
+              <text
+                x={xx}
+                y={H - 8}
+                textAnchor={frac === 0 ? "start" : frac === 1 ? "end" : "middle"}
+                fontSize="13"
+                fill="var(--dim)"
+                fontFamily="ui-monospace, monospace"
+              >
+                {timeLabel(minutes)}
+              </text>
+            </g>
+          );
+        })}
+        {/* 昨收基準虛線 */}
+        {model && prevClose != null && (
+          <>
+            <line
+              x1={padL}
+              x2={padL + plotW}
+              y1={model.y(prevClose)}
+              y2={model.y(prevClose)}
+              stroke="var(--dim)"
+              strokeWidth="1.2"
+              strokeDasharray="5 4"
+              opacity="0.8"
+            />
+            <text
+              x={padL + 4}
+              y={model.y(prevClose) - 6}
+              fontSize="13"
+              fill="var(--dim)"
+            >
+              昨收 {fmtPrice(prevClose)}
+            </text>
+          </>
+        )}
+        {/* 分時線＋面積 */}
+        {model && model.coords.length > 0 && (
+          <>
+            <polygon
+              points={`${model.coords[0]?.[0].toFixed(1)},${padT + plotH} ${model.coords
+                .map(([cx, cy]) => `${cx.toFixed(1)},${cy.toFixed(1)}`)
+                .join(" ")} ${model.coords[model.coords.length - 1]?.[0].toFixed(1)},${padT + plotH}`}
+              fill={`url(#${areaId})`}
+            />
+            {model.coords.length > 1 && (
+              <polyline
+                points={model.coords
+                  .map(([cx, cy]) => `${cx.toFixed(1)},${cy.toFixed(1)}`)
+                  .join(" ")}
+                fill="none"
+                stroke={color}
+                strokeWidth="2.2"
+                strokeLinejoin="round"
+                strokeLinecap="round"
+              />
+            )}
+            {lastPoint && (
+              <circle
+                cx={model.x(lastPoint[0])}
+                cy={model.y(lastPoint[1])}
+                r="4"
+                fill={color}
+                stroke="var(--surface)"
+                strokeWidth="1.6"
+              />
+            )}
+          </>
+        )}
+        {/* 點按/拖拉的時點標示 */}
+        {hoverPoint && hoverCoord && (
+          <>
+            <line
+              x1={hoverCoord[0]}
+              x2={hoverCoord[0]}
+              y1={padT}
+              y2={padT + plotH}
+              stroke="var(--dim)"
+              strokeWidth="1"
+              strokeDasharray="3 3"
+            />
+            <circle
+              cx={hoverCoord[0]}
+              cy={hoverCoord[1]}
+              r="4.5"
+              fill="var(--surface)"
+              stroke={color}
+              strokeWidth="2.2"
+            />
+          </>
+        )}
+        {points.length === 0 && (
+          <text
+            x={padL + plotW / 2}
+            y={padT + plotH / 2}
+            textAnchor="middle"
+            fontSize="16"
+            fill="var(--dim)"
+          >
+            {emptyText}
+          </text>
+        )}
+      </svg>
+      <div
+        aria-live="polite"
+        className="flex min-h-6 flex-wrap items-baseline gap-x-3 px-1 text-sm text-[var(--dim)]"
+      >
+        {hoverPoint ? (
+          <>
+            <span className="font-mono">
+              {timeLabel(
+                Math.round(
+                  session.openMin +
+                    hoverPoint[0] * (session.closeMin - session.openMin),
+                ),
+              )}
+            </span>
+            <span className="font-mono font-semibold text-[var(--text)]">
+              {fmtPrice(hoverPoint[1])}
+            </span>
+            {prevClose != null && prevClose !== 0 && (
+              <span
+                className={`font-mono ${trendClass(hoverPoint[1] - prevClose)}`}
+              >
+                {fmtSigned(hoverPoint[1] - prevClose)}（
+                {fmtPct(((hoverPoint[1] - prevClose) / prevClose) * 100)}）
+              </span>
+            )}
+          </>
+        ) : (
+          <span>
+            {intraday.state === "last" && intraday.date
+              ? `${intraday.date.slice(5).replace("-", "/")} 分時（非開盤日）`
+              : intraday.state === "today"
+                ? "今日分時 · 點按圖表看各時點"
+                : "今日分時"}
+          </span>
+        )}
+      </div>
+    </div>
   );
 }
 

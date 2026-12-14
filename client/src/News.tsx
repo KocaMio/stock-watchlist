@@ -8,6 +8,7 @@ type PointerEvent as ReactPointerEvent,
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "./api";
 import { ManageNewsFiltersModal } from "./dialogs";
+import { usePageVisible } from "./refresh";
 import {
 fmtDateTime,
 fmtRelativeTime,
@@ -25,11 +26,13 @@ type NewsItem,
 const NEWS_QUERY_KEY = ["news"] as const;
 
 export function useNewsQuery() {
+  // 頁面在背景時暫停輪詢，回前景由 staleTime 判定是否補抓。
+  const visible = usePageVisible();
   return useQuery({
     queryKey: NEWS_QUERY_KEY,
     queryFn: () => api.getNews({ force: false }),
     staleTime: 5 * 60_000,
-    refetchInterval: 5 * 60_000,
+    refetchInterval: visible ? 5 * 60_000 : false,
   });
 }
 
@@ -317,10 +320,10 @@ export function NewsPage() {
             : "新聞載入中…"}
         {!isFocus &&
           failedSources.length > 0 &&
-          ` · ${failedSources.map((s) => `${s.source}${s.channel}`).join("、")} 暫時抓不到，顯示快取`}
+          ` · ${failedSources.map((s) => `${s.source}${s.channel}`).join("、")} 暫時抓不到，顯示先前內容`}
         {isFocus &&
           focusQuery.data?.error &&
-          " · 暫時抓不到最新文章，顯示快取"}
+          " · 暫時抓不到最新文章，顯示先前內容"}
       </p>
 
       {isFocus ? (

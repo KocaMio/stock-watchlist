@@ -50,6 +50,13 @@
       "when": 1797166575099,
       "tag": "0007_add_news_filter_prefs",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "6",
+      "when": 1797212247152,
+      "tag": "0008_add_industry_cache",
+      "breakpoints": true
     }
   ]
 }

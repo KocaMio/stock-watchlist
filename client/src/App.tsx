@@ -4,10 +4,12 @@ import { RefreshStatusLine, SafeAreaTopScrim, setFailureNoticeText } from "@hatc
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
 import { api } from "./api";
-import { Sparkline } from "./charts";
+import { IntradaySparkline } from "./charts";
 import { DetailPage } from "./Detail";
 import { NewsPage, NewsTicker, useNewsRefresh } from "./News";
 import { PullToRefresh } from "./PullToRefresh";
+import { isIntradayRefresh, useQuoteRefreshMs } from "./refresh";
+import { FreshnessLabel } from "./Freshness";
 import { Switch } from "./Switch";
 import {
 AddByImageModal,
@@ -33,6 +35,7 @@ fmtPrice,
 fmtQuoteTime,
 fmtSigned,
 fmtSignedInt,
+quoteSourceLabel,
 trendClass,
 unitLabel,
 type StockRow,
@@ -90,7 +93,7 @@ export function App() {
   // 左右滑在這份順序裡切換上一支/下一支；scrollY 是離開列表時的捲動
   // 位置，返回時還原。
   const [detail, setDetail] = useState<{
-    items: { id: number; name: string; code: string }[];
+    items: StockRow[];
     index: number;
     scrollY: number;
   } | null>(null);
@@ -111,6 +114,7 @@ export function App() {
   const tabsQuery = useQuery({
     queryKey: ["tabs"],
     queryFn: () => api.listTabs({}),
+    staleTime: 30_000,
   });
   const tabs = tabsQuery.data?.tabs ?? [];
   const visibleTabs = tabs.filter((t) => !t.hidden);
@@ -134,11 +138,28 @@ export function App() {
 
   const openDetail = (
     itemId: number,
-    orderedItems: { id: number; name: string; code: string }[],
+    orderedItems: StockRow[],
   ) => {
     const index = orderedItems.findIndex((i) => i.id === itemId);
     setDetail({
-      items: index >= 0 ? orderedItems : [{ id: itemId, name: "", code: "" }],
+      items:
+        index >= 0
+          ? orderedItems
+          : [
+              {
+                id: itemId,
+                tabId: 0,
+                code: "",
+                symbol: "",
+                name: "",
+                shares: null,
+                costPrice: null,
+                currency: "TWD",
+                instrumentType: "EQUITY",
+                industry: { code: null, name: null },
+                quote: null,
+              },
+            ],
       index: Math.max(0, index),
       scrollY: window.scrollY,
     });
@@ -211,7 +232,7 @@ function Overview({
   onTogglePnl: (next: boolean) => void;
   onSelectItem: (
     itemId: number,
-    orderedItems: { id: number; name: string; code: string }[],
+    orderedItems: StockRow[],
   ) => void;
 }) {
   const queryClient = useQueryClient();
@@ -314,14 +335,50 @@ function Overview({
     return () => document.removeEventListener("pointerdown", closeOnOutside);
   }, [openCardId]);
 
+  // 報價刷新節奏：台股盤中每 5 秒（與 MIS 揭示對齊）、非盤中每
+  // 60 秒，頁面在背景時暫停、回前景立即補刷（見 refresh.ts；
+  // server 逐檔門檻配合，美股維持 60 秒，MIS 故障/假日時自動降速）。
+  const quoteRefreshMs = useQuoteRefreshMs();
   const itemsQuery = useQuery({
     queryKey: ["tab-items", activeTab?.id],
     queryFn: () => api.listTabItems({ tabId: activeTab?.id ?? -1 }),
     enabled: activeTab != null && !isNews,
-    refetchInterval: 60_000,
+    refetchInterval: quoteRefreshMs,
+    staleTime: isIntradayRefresh(quoteRefreshMs) ? 2_000 : 20_000,
   });
+  // 快照先行：清單先用 server 快照立即渲染，stale（台股盤中快照
+  // 超過 4 秒、其餘 60 秒）時背景刷新整分頁，不讓開啟清單等
+  // MIS/Yahoo 整批抓取。背景刷新 force=false，server 只抓過期的
+  // 檔且失敗退避中的檔跳過；回傳的最新清單直接寫入快取，省一次
+  // 重讀。同一分頁在一個刷新間隔內只背景刷新一次。
+  const bgRefreshAtRef = useRef<Record<number, number>>({});
+  const bgRefresh = useMutation({
+    mutationFn: async (tabId: number) =>
+      await api.refreshTabQuotes({ tabId, force: false }),
+    onError: () => {},
+    onSuccess: (data, tabId) => {
+      queryClient.setQueryData(["tab-items", tabId], (prev: typeof itemsQuery.data) =>
+        prev ? { ...prev, items: data.items, stale: data.stale, status: data.status } : prev,
+      );
+    },
+    onSettled: (_data, error, tabId) => {
+      if (error) void queryClient.invalidateQueries({ queryKey: ["tab-items", tabId] });
+    },
+  });
+  const itemsStale = itemsQuery.data?.stale === true;
+  const activeTabId = activeTab?.id;
+  useEffect(() => {
+    if (!itemsStale || activeTabId == null || isNews || quoteRefreshMs === false) return;
+    const last = bgRefreshAtRef.current[activeTabId] ?? 0;
+    if (Date.now() - last < quoteRefreshMs - 2_000) return;
+    bgRefreshAtRef.current[activeTabId] = Date.now();
+    bgRefresh.mutate(activeTabId);
+    // bgRefresh.mutate 穩定；只在 stale 狀態/分頁變化時判斷。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [itemsStale, activeTabId, isNews, itemsQuery.dataUpdatedAt, quoteRefreshMs]);
   const refresh = useMutation({
-    mutationFn: async () => await api.refreshTabQuotes({ tabId: activeTab?.id ?? -1 }),
+    mutationFn: async () =>
+      await api.refreshTabQuotes({ tabId: activeTab?.id ?? -1, force: true }),
     onSuccess: () => setPendingResort(itemsQuery.dataUpdatedAt),
     onError: () => {},
     onSettled: () => queryClient.invalidateQueries({ queryKey: ["tab-items", activeTab?.id] }),
@@ -335,6 +392,12 @@ function Overview({
   };
 
   const stocks = itemsQuery.data?.items ?? [];
+  // 資料新鮮度：本分頁報價中最後一次向來源抓取的時間。
+  const latestFetchedAt = stocks.reduce<string | null>(
+    (latest, s) =>
+      s.quote && (!latest || s.quote.fetchedAt > latest) ? s.quote.fetchedAt : latest,
+    null,
+  );
   const totals = useMemo(() => {
     if (!isHoldings) return null;
     let cost = 0;
@@ -529,7 +592,7 @@ function Overview({
   }, [isDragging]);
 
   // ---- 檢視排序（凍結順序）----
-  // 顯示順序凍結成 id 清單：背景自動更新（60 秒）只更新卡片數值、不重排，
+  // 顯示順序凍結成 id 清單：背景自動更新（盤中 5 秒）只更新卡片數值、不重排，
   // 避免閱讀/捲動中卡片跳動。重新排序的時機：切換排序方式或方向、切分頁、
   // 增刪股票、下拉刷新且新報價已進來。左滑開啟、手指按住卡片或拖曳中
   // 一律延後到操作結束才套用新順序。
@@ -692,6 +755,11 @@ function Overview({
           }}
           className="mt-1 text-sm text-[var(--dim)]"
         />
+        {latestFetchedAt && (
+          <p className="mt-0.5 text-xs text-[var(--dim)]">
+            <FreshnessLabel fetchedAt={latestFetchedAt} />
+          </p>
+        )}
 
         {isHoldings && !showTerrain && showPnl && totals && (
           <section
@@ -763,7 +831,7 @@ function Overview({
             onSelect={(itemId) =>
               onSelectItem(
                 itemId,
-                displayedStocks.map((s) => ({ id: s.id, name: s.name, code: s.code })),
+                displayedStocks,
               )
             }
           />
@@ -799,7 +867,7 @@ function Overview({
                 onSelect={(itemId) =>
                   onSelectItem(
                     itemId,
-                    displayedStocks.map((s) => ({ id: s.id, name: s.name, code: s.code })),
+                    displayedStocks,
                   )
                 }
                 isDragSource={isDragSource}
@@ -1327,14 +1395,17 @@ function StockCard({
       >
         <div className="min-w-0 flex-1">
           <div className="flex items-baseline gap-2">
-            <span className="text-base font-semibold leading-snug">{stock.name}</span>
+            <span className="min-w-0 truncate text-base font-semibold leading-snug">{stock.name}</span>
             <span className="shrink-0 font-mono text-sm text-[var(--dim)]">{stock.code}</span>
           </div>
-          <div className="mt-0.5 text-xs text-[var(--dim)]">
+          <div className="mt-0.5 overflow-hidden text-ellipsis whitespace-nowrap text-xs text-[var(--dim)]">
             {quote ? (
               <>
                 {fmtQuoteTime(quote.quoteTime)}
-                {quote.fromCache && <span className="text-[var(--warn)]"> · 快取</span>}
+                {quoteSourceLabel(quote.source) && <> · {quoteSourceLabel(quote.source)}</>}
+                {quote.trialPrice != null && (
+                  <span className="text-[var(--warn)]"> · 試撮 {fmtPrice(quote.trialPrice)}</span>
+                )}
               </>
             ) : (
               "尚無報價"
@@ -1360,10 +1431,10 @@ function StockCard({
         {quote ? (
           <>
             <div className="hidden shrink-0 sm:block">
-              <Sparkline values={quote.spark} change={quote.change} />
+              <IntradaySparkline intraday={quote.intraday} prevClose={quote.prevClose} change={quote.change} />
             </div>
             <div className="shrink-0 sm:hidden">
-              <Sparkline values={quote.spark} change={quote.change} width={64} height={28} />
+              <IntradaySparkline intraday={quote.intraday} prevClose={quote.prevClose} change={quote.change} width={64} height={28} />
             </div>
             <div className="w-[120px] shrink-0 text-right sm:w-[128px]">
               <div className={`whitespace-nowrap font-mono text-xl font-bold leading-tight ${trendClass(quote.change)}`}>

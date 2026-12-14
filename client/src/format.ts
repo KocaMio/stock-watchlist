@@ -4,14 +4,10 @@ import type { api } from "./api";
 export type StockRow = ApiResponse<typeof api, "listTabItems">["items"][number];
 export type TabInfo = ApiResponse<typeof api, "listTabs">["tabs"][number];
 export type StockDetail = NonNullable<ApiResponse<typeof api, "getStockDetail">["stock"]>;
-export type Bar = StockRow["quote"] extends infer Q
-  ? Q extends { bars: infer B }
-    ? B extends readonly (infer E)[]
-      ? E
-      : never
-    : never
-  : never;
-export type ChipsDay = NonNullable<StockDetail["chips"]>[number];
+/** 日 K 線一根（詳情頁 K 線／近 20 日分頁切換時才撈）。 */
+export type Bar = ApiResponse<typeof api, "getStockBars">["bars"][number];
+/** 三大法人一日買賣超（股）。 */
+export type ChipsDay = NonNullable<ApiResponse<typeof api, "getStockChips">["chips"]>[number];
 export type NewsItem = ApiResponse<typeof api, "getNews">["items"][number];
 export type NewsCategory = NewsItem["categories"][number];
 /** 新聞分類 chip 代號（焦點快訊/全部/與我相關/台股/國際/半導體），順序與顯示由 server 設定決定。 */
@@ -77,11 +73,38 @@ const quoteTimeFmt = new Intl.DateTimeFormat("zh-TW", {
   hour12: false,
 });
 
+/** 報價來源標示：台股即時報價為證交所 MIS，備援/美股為 Yahoo。 */
+export function quoteSourceLabel(
+  source: "mis" | "yahoo" | "tpex" | null | undefined,
+): string | null {
+  if (source === "mis") return "證交所 MIS";
+  if (source === "yahoo") return "Yahoo";
+  if (source === "tpex") return "櫃買中心";
+  return null;
+}
+
 /** 「報價 MM/DD HH:mm」 */
 export function fmtQuoteTime(iso: string): string {
   const parts = quoteTimeFmt.formatToParts(new Date(iso));
   const get = (t: string) => parts.find((p) => p.type === t)?.value ?? "";
   return `報價 ${get("month")}/${get("day")} ${get("hour")}:${get("minute")}`;
+}
+
+const quoteTimeSecFmt = new Intl.DateTimeFormat("zh-TW", {
+  timeZone: "Asia/Taipei",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  hour12: false,
+});
+
+/** 「報價 MM/DD HH:mm:ss」（詳情頁用，秒級看得出資料新鮮度）。 */
+export function fmtQuoteTimeSec(iso: string): string {
+  const parts = quoteTimeSecFmt.formatToParts(new Date(iso));
+  const get = (t: string) => parts.find((p) => p.type === t)?.value ?? "";
+  return `報價 ${get("month")}/${get("day")} ${get("hour")}:${get("minute")}:${get("second")}`;
 }
 
 const newsTimeFmt = new Intl.DateTimeFormat("zh-TW", {

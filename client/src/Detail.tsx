@@ -6,9 +6,11 @@ useRef,
 useState,
 type PointerEvent as ReactPointerEvent,
 } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "./api";
-import { CandleChart, ChipsChart, CHIPS_SERIES_LABELS, type ChipsSeriesKey } from "./charts";
+import { isIntradayRefresh, useQuoteRefreshMs } from "./refresh";
+import { FreshnessLabel } from "./Freshness";
+import { CandleChart, ChipsChart, IntradayChart, CHIPS_SERIES_LABELS, type ChipsSeriesKey } from "./charts";
 import { EditHoldingModal } from "./dialogs";
 import {
 computePnl,
@@ -17,20 +19,39 @@ fmtInt,
 fmtLots,
 fmtPct,
 fmtPrice,
-fmtQuoteTime,
+fmtQuoteTimeSec,
 fmtSigned,
 fmtSignedInt,
 fmtNum,
+quoteSourceLabel,
 trendClass,
+type Bar,
+type ChipsDay,
 unitLabel,
 type StockDetail,
+type StockRow,
 } from "./format";
 
-function Stat({ label, value, mono = true }: { label: string; value: string; mono?: boolean }) {
+function Stat({
+  label,
+  value,
+  mono = true,
+  loading = false,
+}: {
+  label: string;
+  value: string;
+  mono?: boolean;
+  /** 詳情資料還沒回來（先用清單資料渲染）時顯示骨架，不顯示假的「—」。 */
+  loading?: boolean;
+}) {
   return (
     <div className="min-w-0">
       <div className="text-xs text-[var(--dim)]">{label}</div>
-      <div className={`text-base leading-snug ${mono ? "font-mono" : ""}`}>{value}</div>
+      {loading ? (
+        <div aria-hidden="true" className="mt-1 h-5 w-16 animate-pulse rounded bg-[var(--border)]" />
+      ) : (
+        <div className={`text-base leading-snug ${mono ? "font-mono" : ""}`}>{value}</div>
+      )}
     </div>
   );
 }
@@ -53,7 +74,7 @@ export function DetailPage({
   onIndexChange,
   onBack,
 }: {
-  items: { id: number; name: string; code: string }[];
+  items: StockRow[];
   index: number;
   showPnl: boolean;
   onIndexChange: (index: number) => void;
@@ -65,14 +86,65 @@ export function DetailPage({
   const hasPrev = index > 0;
   const hasNext = index < total - 1;
   const queryClient = useQueryClient();
+  // 報價刷新節奏：台股盤中每 5 秒（與 MIS 揭示對齊）、非盤中每
+  // 60 秒，背景暫停、回前景立即補刷（當日分頁跟著更新；server
+  // 逐檔門檻配合，美股維持 60 秒）。
+  const quoteRefreshMs = useQuoteRefreshMs();
   const detail = useQuery({
     queryKey: ["detail", itemId],
     queryFn: () => api.getStockDetail({ itemId }),
-    refetchInterval: 60_000,
+    refetchInterval: quoteRefreshMs,
+    // 短時間內切回同一支不重抓（報價由定時更新維持新鮮）。
+    staleTime: isIntradayRefresh(quoteRefreshMs) ? 2_000 : 30_000,
   });
   const [range, setRange] = useState<1 | 3>(3);
   const [chipsSeries, setChipsSeries] = useState<ChipsSeriesKey>("total");
   const [editing, setEditing] = useState(false);
+  // 下方四分頁：當日（分時＋當日行情）/ K線 / 三大法人 / 近20日。
+  // 資料分開撈：進詳情只載表頭＋當日，其他分頁切換時才抓、抓過
+  // 走 query 快取；切換股票保留目前分頁、只重撈該分頁資料。
+  const [detailTab, setDetailTab] = useState<"day" | "kline" | "chips" | "twenty">("day");
+  const barsQuery = useQuery({
+    queryKey: ["detail-bars", itemId],
+    queryFn: () => api.getStockBars({ itemId }),
+    enabled: itemId > 0 && (detailTab === "kline" || detailTab === "twenty"),
+    staleTime: 60_000,
+    refetchInterval: 60_000,
+  });
+  const chipsQuery = useQuery({
+    queryKey: ["detail-chips", itemId],
+    queryFn: () => api.getStockChips({ itemId }),
+    enabled: itemId > 0 && detailTab === "chips",
+    staleTime: 5 * 60_000,
+  });
+  // 快照先行：表頭/K 線快照過期時背景刷新單檔，完成後重讀，
+  // 不擋首屏；同一檔在一個刷新間隔內只刷新一次。force=false：
+  // server 只在過期時抓（盤中門檻 4 秒、失敗退避中跳過），
+  // 刷新失敗也不會迴圈重打。K 線只在它自己過期（60 秒）時重讀，
+  // 盤中 5 秒節奏不連帶重撈 K 線。
+  const bgRefreshAtRef = useRef<Record<number, number>>({});
+  const barsStaleRef = useRef(false);
+  barsStaleRef.current = barsQuery.data?.stale === true;
+  const bgRefresh = useMutation({
+    mutationFn: async (id: number) =>
+      await api.refreshStockQuote({ itemId: id, force: false }),
+    onError: () => {},
+    onSettled: (_data, _error, id) => {
+      void queryClient.invalidateQueries({ queryKey: ["detail", id] });
+      if (barsStaleRef.current) {
+        void queryClient.invalidateQueries({ queryKey: ["detail-bars", id] });
+      }
+    },
+  });
+  const detailStale = detail.data?.stale === true || barsQuery.data?.stale === true;
+  useEffect(() => {
+    if (!detailStale || itemId <= 0 || quoteRefreshMs === false) return;
+    const last = bgRefreshAtRef.current[itemId] ?? 0;
+    if (Date.now() - last < quoteRefreshMs - 2_000) return;
+    bgRefreshAtRef.current[itemId] = Date.now();
+    bgRefresh.mutate(itemId);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [detailStale, itemId, detail.dataUpdatedAt, barsQuery.dataUpdatedAt, quoteRefreshMs]);
 
   // 預抓上一支/下一支，滑過去立即有資料；query 以 itemId 為 key，
   // 快速連滑時舊請求不會覆蓋新股票。
@@ -82,9 +154,10 @@ export function DetailPage({
       void queryClient.prefetchQuery({
         queryKey: ["detail", neighbor.id],
         queryFn: () => api.getStockDetail({ itemId: neighbor.id }),
+        staleTime: isIntradayRefresh(quoteRefreshMs) ? 2_000 : 30_000,
       });
     }
-  }, [items, index, queryClient]);
+  }, [items, index, queryClient, quoteRefreshMs]);
 
   // ---- 滑動跟隨與過場 ----
   const [slide, setSlide] = useState<{ x: number; animate: boolean }>({ x: 0, animate: false });
@@ -155,7 +228,7 @@ export function DetailPage({
       if (editing || e.metaKey || e.ctrlKey || e.altKey) return;
       const target = e.target as Element | null;
       // K 線圖聚焦時 ←/→ 是移動十字線，不切換股票。
-      if (target?.closest?.("input, textarea, select, [contenteditable], [data-candle-chart]")) return;
+      if (target?.closest?.("input, textarea, select, [contenteditable], [data-candle-chart], [role=tablist]")) return;
       if (e.key === "ArrowLeft") {
         e.preventDefault();
         navigate(-1);
@@ -236,11 +309,38 @@ export function DetailPage({
     }
   };
 
-  const stock = detail.data?.stock ?? null;
-  const bars = useMemo(() => {
-    const all = stock?.quote?.bars ?? [];
-    return range === 1 ? all.slice(-22) : all;
-  }, [stock, range]);
+  // 先用清單已有的報價資料立即渲染（價格/分時/K 線/持股都在清單列
+  // 裡），詳情請求回來後補上開高低/量/52 週/籌碼；不再整頁等全部
+  // 資料回來才顯示。切換上一檔/下一檔同理，每檔都有清單列可先畫。
+  const placeholder: StockDetail | null = current
+    ? {
+        ...current,
+        tabKind: "watch",
+        dayOpen: null,
+        dayHigh: null,
+        dayLow: null,
+        volume: null,
+        week52High: null,
+        week52Low: null,
+        marketCap: null,
+        showChips:
+          current.symbol.endsWith(".TW") && current.instrumentType !== "INDEX",
+      }
+    : null;
+  const stock = detail.data?.stock ?? placeholder;
+  const detailLoading = detail.isPending;
+  const allBars: Bar[] = barsQuery.data?.bars ?? [];
+  const bars = useMemo(
+    () => (range === 1 ? allBars.slice(-22) : allBars),
+    // allBars 每次 render 是新陣列參照時以 query 資料為準。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [barsQuery.data, range],
+  );
+  // 美股/指數/上櫃無三大法人：該分頁隱藏，停在該分頁時切回當日。
+  const showChipsTab = stock?.showChips ?? false;
+  useEffect(() => {
+    if (detailTab === "chips" && stock && !stock.showChips) setDetailTab("day");
+  }, [detailTab, stock]);
 
   const rangeStats = useMemo(() => {
     if (bars.length === 0) return null;
@@ -322,6 +422,11 @@ export function DetailPage({
               {stock?.symbol && (
                 <span className="font-mono text-sm text-[var(--dim)]">{stock.symbol}</span>
               )}
+              {stock?.industry.name && (
+                <span className="rounded-full border border-[var(--border)] px-2 py-0.5 text-xs text-[var(--dim)]">
+                  {stock.industry.name}
+                </span>
+              )}
             </div>
             <div
               aria-label={`第 ${index + 1} 支，共 ${total} 支`}
@@ -341,10 +446,14 @@ export function DetailPage({
           </button>
         </div>
 
-        {detail.isPending && <p className="py-10 text-center text-[var(--dim)]">載入中…</p>}
-        {detail.error && (
+        {detail.error && !stock?.quote && (
           <p role="alert" className="py-10 text-center text-[var(--up)]">
             載入失敗，請返回總覽再試一次。
+          </p>
+        )}
+        {detail.error && stock?.quote && (
+          <p role="alert" className="pt-3 text-center text-sm text-[var(--warn)]">
+            詳情更新失敗，先顯示清單的報價資料。
           </p>
         )}
         {detail.data && !stock && (
@@ -366,8 +475,17 @@ export function DetailPage({
                     <span className="text-sm text-[var(--dim)]">{unitLabel(stock.currency, stock.instrumentType)}</span>
                   </div>
                   <p className="mt-1 text-sm text-[var(--dim)]">
-                    {fmtQuoteTime(stock.quote.quoteTime)}
-                    {stock.quote.fromCache && <span className="text-[var(--warn)]"> · 快取</span>}
+                    {fmtQuoteTimeSec(stock.quote.quoteTime)}
+                    {quoteSourceLabel(stock.quote.source) && (
+                      <> · {quoteSourceLabel(stock.quote.source)}</>
+                    )}{" "}
+                    · <FreshnessLabel fetchedAt={stock.quote.fetchedAt} />
+                    {stock.quote.trialPrice != null && (
+                      <span className="text-[var(--warn)]">
+                        {" "}
+                        · 盤前試撮 {fmtPrice(stock.quote.trialPrice)}（尚未正式成交）
+                      </span>
+                    )}
                   </p>
                 </>
               ) : (
@@ -375,86 +493,164 @@ export function DetailPage({
               )}
             </section>
 
-            <section aria-label="報價明細" className="mt-5 grid grid-cols-3 gap-x-4 gap-y-4 sm:grid-cols-4">
-              <Stat label="開盤" value={fmtPrice(stock.dayOpen)} />
-              <Stat label="最高" value={fmtPrice(stock.dayHigh)} />
-              <Stat label="最低" value={fmtPrice(stock.dayLow)} />
-              <Stat label="前收" value={fmtPrice(stock.quote?.prevClose)} />
-              {stock.instrumentType !== "INDEX" && (
-                <Stat
-                  label={stock.currency === "TWD" ? "成交量（張）" : "成交量（股）"}
-                  value={
-                    stock.volume != null
-                      ? fmtInt(stock.currency === "TWD" ? stock.volume / 1000 : stock.volume)
-                      : "—"
-                  }
-                />
-              )}
-              {stock.marketCap != null && (
-                <Stat label="市值" value={`${fmtInt(stock.marketCap / 100_000_000)} 億 ${stock.currency}`} />
-              )}
-              <Stat
-                label="52 週區間"
-                value={
-                  stock.week52Low != null && stock.week52High != null
-                    ? `${fmtNum(stock.week52Low)} – ${fmtNum(stock.week52High)}`
-                    : "—"
-                }
-              />
-            </section>
+            {/* 四分頁：當日 / K線 / 三大法人 / 近20日行情，資料分開撈
+                （切換時才抓該分頁，抓過走快取；換股保留分頁）。 */}
+            <div
+              role="tablist"
+              aria-label="詳細資料分頁"
+              className="mt-4 flex overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--surface)]"
+            >
+              {(
+                [
+                  ["day", "當日"],
+                  ["kline", "K線"],
+                  ...(showChipsTab ? [["chips", "三大法人"] as const] : []),
+                  ["twenty", "近20日行情"],
+                ] as const
+              ).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  role="tab"
+                  aria-selected={detailTab === key}
+                  onClick={() => setDetailTab(key)}
+                  className={`min-h-11 flex-1 px-2 text-sm sm:text-base ${
+                    detailTab === key
+                      ? "bg-[var(--accent)] font-semibold text-[var(--on-accent)]"
+                      : "text-[var(--dim)]"
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
 
-            {showPnl && (
-              <MyHoldingSection stock={stock} onEdit={() => setEditing(true)} />
+            {detailTab === "day" && (
+              <div role="tabpanel" aria-label="當日">
+                {stock.quote && (
+                  <section aria-label="今日分時線圖" className="mt-4">
+                    <h2 className="mb-2 text-base font-semibold">
+                      今日分時
+                      <span className={`ml-2 font-mono text-sm font-normal ${trendClass(stock.quote.change)}`}>
+                        {fmtPrice(stock.quote.price)}（{fmtPct(stock.quote.changePct)}）
+                      </span>
+                    </h2>
+                    <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3">
+                      <IntradayChart
+                        key={itemId}
+                        intraday={stock.quote.intraday}
+                        prevClose={stock.quote.prevClose}
+                        change={stock.quote.change}
+                        market={stock.currency === "TWD" ? "tw" : "us"}
+                      />
+                    </div>
+                  </section>
+                )}
+
+                <section aria-label="報價明細" className="mt-5 grid grid-cols-3 gap-x-4 gap-y-4 sm:grid-cols-4">
+                  <Stat label="開盤" value={fmtPrice(stock.dayOpen)} loading={detailLoading} />
+                  <Stat label="最高" value={fmtPrice(stock.dayHigh)} loading={detailLoading} />
+                  <Stat label="最低" value={fmtPrice(stock.dayLow)} loading={detailLoading} />
+                  <Stat label="前收" value={fmtPrice(stock.quote?.prevClose)} />
+                  {stock.instrumentType !== "INDEX" && (
+                    <Stat
+                      loading={detailLoading}
+                      label={stock.currency === "TWD" ? "成交量（張）" : "成交量（股）"}
+                      value={
+                        stock.volume != null
+                          ? fmtInt(stock.currency === "TWD" ? stock.volume / 1000 : stock.volume)
+                          : "—"
+                      }
+                    />
+                  )}
+                  {stock.marketCap != null && (
+                    <Stat label="市值" value={`${fmtInt(stock.marketCap / 100_000_000)} 億 ${stock.currency}`} />
+                  )}
+                  <Stat
+                    loading={detailLoading}
+                    label="52 週區間"
+                    value={
+                      stock.week52Low != null && stock.week52High != null
+                        ? `${fmtNum(stock.week52Low)} – ${fmtNum(stock.week52High)}`
+                        : "—"
+                    }
+                  />
+                </section>
+
+                {showPnl && (
+                  <MyHoldingSection stock={stock} onEdit={() => setEditing(true)} />
+                )}
+              </div>
             )}
 
-            <section aria-label="K 線圖" className="mt-7">
-              <div className="mb-2 flex items-center justify-between">
-                <h2 className="text-base font-semibold">
-                  K 線
-                  {rangeStats && (
-                    <span className={`ml-2 font-mono text-sm font-normal ${trendClass(rangeStats.change)}`}>
-                      區間 {fmtSigned(rangeStats.change)}（{fmtPct(rangeStats.pct)}）
-                    </span>
-                  )}
-                </h2>
-                <div className="flex overflow-hidden rounded-lg border border-[var(--border)]" role="group" aria-label="K 線範圍">
-                  {([1, 3] as const).map((r) => (
-                    <button
-                      key={r}
-                      type="button"
-                      aria-pressed={range === r}
-                      onClick={() => setRange(r)}
-                      className={`px-3 py-1.5 text-sm ${range === r ? "bg-[var(--accent)] text-[var(--on-accent)]" : "text-[var(--dim)]"}`}
-                    >
-                      {r} 個月
-                    </button>
-                  ))}
+            {detailTab === "kline" && (
+              <section role="tabpanel" aria-label="K 線圖" className="mt-4">
+                <div className="mb-2 flex items-center justify-between">
+                  <h2 className="text-base font-semibold">
+                    K 線
+                    {rangeStats && (
+                      <span className={`ml-2 font-mono text-sm font-normal ${trendClass(rangeStats.change)}`}>
+                        區間 {fmtSigned(rangeStats.change)}（{fmtPct(rangeStats.pct)}）
+                      </span>
+                    )}
+                  </h2>
+                  <div className="flex overflow-hidden rounded-lg border border-[var(--border)]" role="group" aria-label="K 線範圍">
+                    {([1, 3] as const).map((r) => (
+                      <button
+                        key={r}
+                        type="button"
+                        aria-pressed={range === r}
+                        onClick={() => setRange(r)}
+                        className={`px-3 py-1.5 text-sm ${range === r ? "bg-[var(--accent)] text-[var(--on-accent)]" : "text-[var(--dim)]"}`}
+                      >
+                        {r} 個月
+                      </button>
+                    ))}
+                  </div>
                 </div>
-              </div>
-              <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3">
-                <CandleChart
-                  key={`${itemId}-${range}`}
-                  bars={bars}
-                  volumeUnit={
-                    stock.instrumentType === "INDEX"
-                      ? null
-                      : stock.currency === "TWD"
-                        ? "張"
-                        : "股"
-                  }
-                />
-              </div>
-            </section>
+                {barsQuery.isPending ? (
+                  <div aria-label="K 線載入中" className="h-64 animate-pulse rounded-xl border border-[var(--border)] bg-[var(--surface)]" />
+                ) : barsQuery.error ? (
+                  <p role="alert" className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4 text-sm text-[var(--up)]">
+                    K 線載入失敗，請切換分頁再試一次。
+                  </p>
+                ) : (
+                  <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3">
+                    <CandleChart
+                      key={`${itemId}-${range}`}
+                      bars={bars}
+                      volumeUnit={
+                        stock.instrumentType === "INDEX"
+                          ? null
+                          : stock.currency === "TWD"
+                            ? "張"
+                            : "股"
+                      }
+                    />
+                  </div>
+                )}
+              </section>
+            )}
 
-            {stock.showChips && (
+            {detailTab === "chips" && showChipsTab && (
               <ChipsSection
-                stock={stock}
+                days={chipsQuery.data?.chips ?? null}
+                chipsError={chipsQuery.data?.chipsError ?? null}
                 series={chipsSeries}
                 onSeriesChange={setChipsSeries}
+                loading={chipsQuery.isPending}
+                error={chipsQuery.error != null}
               />
             )}
 
-            <TwentyDaySection key={itemId} stock={stock} />
+            {detailTab === "twenty" && (
+              <TwentyDaySection
+                bars={allBars}
+                currency={stock.currency}
+                loading={barsQuery.isPending}
+                error={barsQuery.error != null}
+              />
+            )}
           </>
         )}
       </main>
@@ -466,63 +662,60 @@ export function DetailPage({
   );
 }
 
-function TwentyDaySection({ stock }: { stock: StockDetail }) {
-  const [open, setOpen] = useState(false);
+function TwentyDaySection({
+  bars,
+  currency,
+  loading,
+  error,
+}: {
+  bars: Bar[];
+  currency: string;
+  loading: boolean;
+  error: boolean;
+}) {
   return (
-    <section aria-label="近 20 日行情" className="mt-7">
-      <div className="overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--surface)]">
-        <button
-          type="button"
-          aria-expanded={open}
-          aria-controls="twenty-day-table"
-          onClick={() => setOpen((v) => !v)}
-          className="flex min-h-11 w-full items-center justify-between px-3 py-2.5 text-left"
-        >
-          <span className="text-base font-semibold">近 20 日行情</span>
-          <span
-            aria-hidden="true"
-            className={`text-[var(--dim)] transition-transform ${open ? "rotate-180" : ""}`}
-          >
-            ▾
-          </span>
-        </button>
-        {open && (
-          <div id="twenty-day-table" className="border-t border-[var(--border)]">
-            <div className="overflow-x-auto">
-              <table className="w-full min-w-[520px] text-sm">
-                <thead>
-                  <tr className="border-b border-[var(--border)] text-left text-[var(--dim)]">
-                    <th className="px-3 py-2 font-medium">日期</th>
-                    <th className="px-3 py-2 text-right font-medium">開盤</th>
-                    <th className="px-3 py-2 text-right font-medium">最高</th>
-                    <th className="px-3 py-2 text-right font-medium">最低</th>
-                    <th className="px-3 py-2 text-right font-medium">收盤</th>
-                    <th className="px-3 py-2 text-right font-medium">漲跌</th>
-                    <th className="px-3 py-2 text-right font-medium">{stock.currency === "TWD" ? "成交量（張）" : "成交量（股）"}</th>
+    <section role="tabpanel" aria-label="近 20 日行情" className="mt-4">
+      <h2 className="mb-2 text-base font-semibold">近 20 日行情</h2>
+      {loading ? (
+        <div aria-label="近 20 日行情載入中" className="h-64 animate-pulse rounded-xl border border-[var(--border)] bg-[var(--surface)]" />
+      ) : error ? (
+        <p role="alert" className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4 text-sm text-[var(--up)]">
+          近 20 日行情載入失敗，請切換分頁再試一次。
+        </p>
+      ) : (
+        <div className="overflow-x-auto rounded-xl border border-[var(--border)] bg-[var(--surface)]">
+          <table className="w-full min-w-[520px] text-sm">
+            <thead>
+              <tr className="border-b border-[var(--border)] text-left text-[var(--dim)]">
+                <th className="px-3 py-2 font-medium">日期</th>
+                <th className="px-3 py-2 text-right font-medium">開盤</th>
+                <th className="px-3 py-2 text-right font-medium">最高</th>
+                <th className="px-3 py-2 text-right font-medium">最低</th>
+                <th className="px-3 py-2 text-right font-medium">收盤</th>
+                <th className="px-3 py-2 text-right font-medium">漲跌</th>
+                <th className="px-3 py-2 text-right font-medium">{currency === "TWD" ? "成交量（張）" : "成交量（股）"}</th>
+              </tr>
+            </thead>
+            <tbody className="font-mono">
+              {bars.slice(-20).reverse().map((b, i, arr) => {
+                const prev = arr[i + 1];
+                const chg = b.close != null && prev?.close != null ? b.close - prev.close : null;
+                return (
+                  <tr key={b.date} className="border-b border-[var(--border)] last:border-0">
+                    <td className="px-3 py-1.5">{fmtDayLabel(b.date)}</td>
+                    <td className="px-3 py-1.5 text-right">{fmtPrice(b.open)}</td>
+                    <td className="px-3 py-1.5 text-right">{fmtPrice(b.high)}</td>
+                    <td className="px-3 py-1.5 text-right">{fmtPrice(b.low)}</td>
+                    <td className="px-3 py-1.5 text-right">{fmtPrice(b.close)}</td>
+                    <td className={`px-3 py-1.5 text-right ${trendClass(chg)}`}>{fmtSigned(chg)}</td>
+                    <td className="px-3 py-1.5 text-right">{b.volume != null ? fmtInt(currency === "TWD" ? b.volume / 1000 : b.volume) : "—"}</td>
                   </tr>
-                </thead>
-                <tbody className="font-mono">
-                  {(stock.quote?.bars ?? []).slice(-20).reverse().map((b, i, arr) => {
-                    const prev = arr[i + 1];
-                    const chg = b.close != null && prev?.close != null ? b.close - prev.close : null;
-                    return (
-                      <tr key={b.date} className="border-b border-[var(--border)] last:border-0">
-                        <td className="px-3 py-1.5">{fmtDayLabel(b.date)}</td>
-                        <td className="px-3 py-1.5 text-right">{fmtPrice(b.open)}</td>
-                        <td className="px-3 py-1.5 text-right">{fmtPrice(b.high)}</td>
-                        <td className="px-3 py-1.5 text-right">{fmtPrice(b.low)}</td>
-                        <td className="px-3 py-1.5 text-right">{fmtPrice(b.close)}</td>
-                        <td className={`px-3 py-1.5 text-right ${trendClass(chg)}`}>{fmtSigned(chg)}</td>
-                        <td className="px-3 py-1.5 text-right">{b.volume != null ? fmtInt(stock.currency === "TWD" ? b.volume / 1000 : b.volume) : "—"}</td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        )}
-      </div>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
     </section>
   );
 }
@@ -565,25 +758,40 @@ function MyHoldingSection({ stock, onEdit }: { stock: StockDetail; onEdit: () =>
 }
 
 function ChipsSection({
-  stock,
+  days,
+  chipsError,
   series,
   onSeriesChange,
+  loading = false,
+  error = false,
 }: {
-  stock: StockDetail;
+  days: ChipsDay[] | null;
+  chipsError: string | null;
   series: ChipsSeriesKey;
   onSeriesChange: (s: ChipsSeriesKey) => void;
+  loading?: boolean;
+  error?: boolean;
 }) {
-  const days = stock.chips;
   const latest = days?.[0];
   return (
-    <section aria-label="三大法人籌碼" className="mt-7">
+    <section role="tabpanel" aria-label="三大法人籌碼" className="mt-4">
       <h2 className="mb-2 text-base font-semibold">
         三大法人籌碼
         {latest && <span className="ml-2 text-sm font-normal text-[var(--dim)]">{fmtDayLabel(latest.date)}（單位：張）</span>}
       </h2>
-      {!days && (
+      {!days && loading && (
+        <div aria-hidden="true" className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+          {[0, 1, 2, 3].map((i) => (
+            <div key={i} className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3">
+              <div className="h-4 w-14 animate-pulse rounded bg-[var(--border)]" />
+              <div className="mt-2 h-7 w-20 animate-pulse rounded bg-[var(--border)]" />
+            </div>
+          ))}
+        </div>
+      )}
+      {!days && !loading && (
         <p className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4 text-sm text-[var(--dim)]">
-          {stock.chipsError ?? "籌碼資料載入中…盤後公布後會自動更新。"}
+          {error ? "籌碼載入失敗，請切換分頁再試一次。" : (chipsError ?? "尚無籌碼資料，盤後公布後會自動更新。")}
         </p>
       )}
       {days && latest && (

@@ -2,12 +2,12 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import {
-  fmtPct,
-  seaAirColorAt,
-  trendClass,
-  verticalRangeFor,
-  type StockRow,
-  type VerticalRange,
+fmtPct,
+seaAirColorAt,
+trendClass,
+verticalRangeFor,
+type StockRow,
+type VerticalRange,
 } from "./format";
 
 // 3D 持股全景（海空剖面）：海平面是基準面，漲跌幅決定高度/深度
@@ -20,13 +20,16 @@ import {
 // 海水半透明、顏色隨深度漸深（淺層透亮藍到深海近黑藍），透視
 // 直接比較每艘潛水艇的深度。不同深度有不同魚：淺層小熱帶魚群、
 // 中層魚、深海發光的燈籠魚（都小小隻點綴），會游動；沒有海底，
-// 海水往下漸暗到底。場景拉寬、間距加大，持股不擠。
+// 海水往下漸暗到底。場景拉寬、間距加大，多檔不擠。
 // 上漲依漲幅分級載具：不到 1%（含平盤）是海面上的船（輕微浮動、
 // 海面有波浪）、1~3% 直升機（旋翼轉動）、3~6% 戰鬥機、6% 以上
 // 火箭（尾焰）。天空隨高度變化：低空藍天白雲＋少量小鳥、中高空
 // 漸深、火箭高度接近太空（深藍黑＋星星），高空沒有鳥。
-// 載具/潛水艇大小依市值權重（最大持股靠中央），標籤只有名稱
+// 載具/潛水艇大小依市值權重（權重最大者靠中央），標籤只有名稱
 // 與今日漲跌%，不顯示任何金額（市值/損益/價格），隱私比照 widget。
+// 每艘載具側上方掛產業主題配件（證交所 33 類：半導體晶片、航運
+// 錨、金融金幣、光電燈泡…，ETF 是成分股籃子），緩慢旋轉；選股
+// 資訊列顯示產業類別名稱，幫助把畫面與股票身分連結。
 //
 // 報價定時更新時載具平滑升降到新高度/深度，跨分級門檻時新舊
 // 載具縮放變換（不閃爍），動態範圍也平滑過渡，標籤數字同步更新；
@@ -40,7 +43,8 @@ import {
 // touch-callout none、canvas touch-action none），拖曳/長按不反白、
 // 不跳選取選單；其他頁面選取不受影響。拖曳旋轉、雙指（或滾輪）
 // 縮放，初始鏡頭同時看到海面上下。元件只在 3D 模式掛載，離開時
-// 釋放 WebGL 資源；報價每 60 秒更新時載具就地升降/換級，不重建
+// 釋放 WebGL 資源；報價更新（盤中每 5 秒）時載具以指數阻尼平滑
+// 就地升降/換級，不重建
 // 場景、不重置鏡頭。
 
 interface PlotData {
@@ -48,6 +52,10 @@ interface PlotData {
   name: string;
   code: string;
   changePct: number | null;
+  /** 證交所產業別代碼（"24" 半導體等；"ETF" 為 ETF／其他，null 查無）。 */
+  industryCode: string | null;
+  /** 產業類別名稱，選股資訊列顯示。 */
+  industryName: string | null;
   /** 市值（股數×現價），只用來排位置與載具大小，永遠不顯示。 */
   weight: number;
 }
@@ -59,6 +67,8 @@ interface VehicleRig {
   rotor: THREE.Group | null;
   propeller: THREE.Group | null;
   flame: THREE.Mesh | null;
+  /** 產業主題配件（證交所 33 類），掛在載具側上方緩慢旋轉。 */
+  accessory?: THREE.Group;
 }
 
 interface PlotNode {
@@ -89,6 +99,9 @@ interface PlotNode {
   labelStagger: number;
   labelKey: string;
   phase: number;
+  /** 氣泡尾跡速度/橫向偏移（依代號 deterministic 變化）。 */
+  bubbleSpeed: number;
+  bubbleX: number;
 }
 
 interface Fish {
@@ -134,6 +147,11 @@ interface Assets {
   cylinder: THREE.CylinderGeometry;
   sphere: THREE.SphereGeometry;
   cone: THREE.ConeGeometry;
+  torus: THREE.TorusGeometry;
+  /** 閃電形狀（電器電纜配件），原點置中、高約 1.1。 */
+  bolt: THREE.ShapeGeometry;
+  /** 星形（其他業配件），原點置中、半徑約 0.55。 */
+  star: THREE.ShapeGeometry;
   subMats: THREE.MeshStandardMaterial[];
   subAccent: THREE.MeshStandardMaterial;
   glass: THREE.MeshStandardMaterial;
@@ -148,6 +166,9 @@ interface Assets {
   flameOuter: THREE.MeshBasicMaterial;
   flameInner: THREE.MeshBasicMaterial;
   bubble: THREE.MeshBasicMaterial;
+  /** 同級載具變化用的材質快取（依顏色/參數共用，不重複建立）。 */
+  matCache: Map<string, THREE.MeshStandardMaterial>;
+  basicCache: Map<string, THREE.MeshBasicMaterial>;
 }
 
 interface SceneState {
@@ -388,11 +409,32 @@ function createAssets(): Assets {
     roughness = 0.8,
     extra: Partial<THREE.MeshStandardMaterialParameters> = {},
   ) => new THREE.MeshStandardMaterial({ color, roughness, metalness: 0.05, ...extra });
+  const boltShape = new THREE.Shape();
+  boltShape.moveTo(0.14, 0.56);
+  boltShape.lineTo(-0.3, -0.06);
+  boltShape.lineTo(-0.02, -0.06);
+  boltShape.lineTo(-0.16, -0.56);
+  boltShape.lineTo(0.32, 0.1);
+  boltShape.lineTo(0.02, 0.1);
+  boltShape.closePath();
+  const starShape = new THREE.Shape();
+  for (let i = 0; i < 10; i++) {
+    const radius = i % 2 === 0 ? 0.56 : 0.24;
+    const angle = (i / 10) * Math.PI * 2 + Math.PI / 2;
+    const x = Math.cos(angle) * radius;
+    const y = Math.sin(angle) * radius;
+    if (i === 0) starShape.moveTo(x, y);
+    else starShape.lineTo(x, y);
+  }
+  starShape.closePath();
   return {
     box: new THREE.BoxGeometry(1, 1, 1),
     cylinder: new THREE.CylinderGeometry(1, 1, 1, 16),
     sphere: new THREE.SphereGeometry(1, 22, 16),
     cone: new THREE.ConeGeometry(1, 1, 20),
+    torus: new THREE.TorusGeometry(1, 0.3, 10, 26),
+    bolt: new THREE.ShapeGeometry(boltShape),
+    star: new THREE.ShapeGeometry(starShape),
     // 潛水艇艇身依深度三級綠：淺層亮綠、深海暗綠。
     subMats: [std("#2f9e7e", 0.55), std("#1f7a63", 0.6), std("#14532f", 0.65)],
     subAccent: std("#f2c14e", 0.6),
@@ -421,6 +463,8 @@ function createAssets(): Assets {
       opacity: 0.45,
       depthWrite: false,
     }),
+    matCache: new Map(),
+    basicCache: new Map(),
   };
 }
 
@@ -444,48 +488,175 @@ function part(
   return mesh;
 }
 
-/** 船（漲幅不到 1%／平盤）：海面上航行，紅旗＋煙囪。面向 +X。 */
-function buildShip(assets: Assets): VehicleRig {
+// ---------------------------------------------------------------------------
+// 同級載具變化：每檔依代號 deterministic 產生外觀變化（顏色/條紋/燈色/
+// 船型/帆色/塗裝/尾焰色/朝向/動畫相位），同一分級很多檔時不千篇一律；
+// 色系維持漲紅跌綠的家族色，分級仍一眼可辨。材質走快取共用。
+// ---------------------------------------------------------------------------
+
+/** 代號 → 穩定 hash（FNV-1a），同一檔每次開啟長一樣。 */
+function hashCode(code: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < code.length; i++) {
+    h ^= code.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+/** 由 seed 產生 deterministic 亂數序列（mulberry32）。 */
+function rngFor(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function pick<T>(rng: () => number, options: readonly T[]): T {
+  return options[Math.floor(rng() * options.length)] ?? options[0] as T;
+}
+
+function cachedStd(
+  assets: Assets,
+  color: string,
+  roughness = 0.65,
+  extra: Partial<THREE.MeshStandardMaterialParameters> = {},
+): THREE.MeshStandardMaterial {
+  const key = `${color}|${roughness}|${extra.emissive ?? ""}|${extra.emissiveIntensity ?? ""}|${extra.metalness ?? ""}|${extra.side ?? ""}`;
+  let mat = assets.matCache.get(key);
+  if (!mat) {
+    mat = new THREE.MeshStandardMaterial({
+      color,
+      roughness,
+      metalness: 0.05,
+      ...extra,
+    });
+    assets.matCache.set(key, mat);
+  }
+  return mat;
+}
+
+function cachedBasic(
+  assets: Assets,
+  color: string,
+  opacity: number,
+): THREE.MeshBasicMaterial {
+  const key = `${color}|${opacity}`;
+  let mat = assets.basicCache.get(key);
+  if (!mat) {
+    mat = new THREE.MeshBasicMaterial({ color, transparent: true, opacity });
+    assets.basicCache.set(key, mat);
+  }
+  return mat;
+}
+
+const FLAME_PAIRS: readonly (readonly [string, string])[] = [
+  ["#f07d1a", "#ffd23f"],
+  ["#ffb020", "#fff3b0"],
+  ["#e85d1a", "#ffb020"],
+  ["#4fc3f7", "#dff4ff"],
+];
+
+/** 三角帆（帆船用），原點在桅杆底部。 */
+function sailMesh(assets: Assets, color: string, w: number, h: number): Mesh {
+  const shape = new THREE.Shape();
+  shape.moveTo(0, 0);
+  shape.lineTo(0, h);
+  shape.lineTo(w, h * 0.08);
+  shape.closePath();
+  const mesh = new THREE.Mesh(
+    new THREE.ShapeGeometry(shape),
+    cachedStd(assets, color, 0.85, { side: THREE.DoubleSide }),
+  ) as Mesh;
+  mesh.castShadow = true;
+  return mesh;
+}
+
+/** 船（漲幅不到 1%／平盤）：貨船/帆船/漁船三型，面向 +X。 */
+function buildShip(assets: Assets, rng: () => number): VehicleRig {
   const group = new THREE.Group();
-  // 船身＋船頭。
-  group.add(part(assets.box, assets.hullRed, 1.15, 0.3, 0.52, -0.12, 0.05, 0));
-  const bow = part(assets.cone, assets.hullRed, 0.26, 0.55, 0.26, 0.68, 0.05, 0);
+  const hullMat = cachedStd(assets, pick(rng, ["#c94f42", "#d96c47", "#b83a48", "#cf5a3a", "#c2503c"]), 0.7);
+  const accentMat = cachedStd(assets, pick(rng, ["#d92b3a", "#e0672f", "#f2c14e", "#c2185b"]), 0.6);
+  const type = Math.floor(rng() * 3); // 0 貨船、1 帆船、2 漁船
+  // 船身＋船頭＋甲板（三型共用，長寬微差）。
+  const hullLen = 1.08 + rng() * 0.18;
+  group.add(part(assets.box, hullMat, hullLen, 0.3, 0.52, -0.12, 0.05, 0));
+  const bow = part(assets.cone, hullMat, 0.26, 0.55, 0.26, -0.12 + hullLen / 2 + 0.22, 0.05, 0);
   bow.rotation.z = -Math.PI / 2;
   group.add(bow);
-  group.add(part(assets.box, assets.wood, 1.2, 0.07, 0.56, -0.1, 0.23, 0));
-  // 船艙＋窗。
-  group.add(part(assets.box, assets.white, 0.55, 0.34, 0.44, -0.22, 0.44, 0));
-  group.add(part(assets.box, assets.glass, 0.57, 0.13, 0.46, -0.22, 0.52, 0));
-  group.add(part(assets.box, assets.redDark, 0.62, 0.07, 0.5, -0.22, 0.65, 0));
-  // 煙囪＋桅杆紅旗。
-  group.add(part(assets.cylinder, assets.dark, 0.09, 0.34, 0.09, -0.48, 0.78, 0));
-  group.add(part(assets.cylinder, assets.wood, 0.025, 0.72, 0.025, 0.28, 0.6, 0));
-  const flag = part(assets.cone, assets.red, 0.1, 0.34, 0.02, 0.45, 0.88, 0);
-  flag.rotation.z = Math.PI / 2;
-  group.add(flag);
+  group.add(part(assets.box, assets.wood, hullLen + 0.05, 0.07, 0.56, -0.1, 0.23, 0));
+  if (type === 1) {
+    // 帆船：高桅杆＋主帆（帆色變化）＋小三角前帆。
+    const sailColor = pick(rng, ["#f4f6f8", "#f6d8a8", "#f2b8c6", "#bfe3f5", "#f9e79f"]);
+    group.add(part(assets.cylinder, assets.wood, 0.03, 1.15, 0.03, 0.05, 0.8, 0));
+    const main = sailMesh(assets, sailColor, -0.62, 0.95);
+    main.position.set(0.02, 0.32, 0);
+    group.add(main);
+    const jib = sailMesh(assets, sailColor, 0.48, 0.68);
+    jib.position.set(0.1, 0.32, 0);
+    group.add(jib);
+    group.add(part(assets.box, assets.white, 0.42, 0.2, 0.4, -0.38, 0.36, 0));
+    const flag = part(assets.cone, accentMat, 0.09, 0.3, 0.02, 0.2, 1.42, 0);
+    flag.rotation.z = Math.PI / 2;
+    group.add(flag);
+  } else if (type === 2) {
+    // 漁船：小船艙＋吊桿＋甲板漁箱。
+    group.add(part(assets.box, assets.white, 0.4, 0.36, 0.42, -0.4, 0.44, 0));
+    group.add(part(assets.box, assets.glass, 0.42, 0.13, 0.44, -0.4, 0.53, 0));
+    const boom = part(assets.cylinder, assets.wood, 0.03, 0.95, 0.03, 0.05, 0.72, 0);
+    boom.rotation.z = -0.7;
+    group.add(boom);
+    group.add(part(assets.cylinder, assets.wood, 0.03, 0.8, 0.03, -0.12, 0.62, 0));
+    const crateMat = cachedStd(assets, pick(rng, ["#7fb069", "#e0a458", "#6a9cc6"]), 0.85);
+    group.add(part(assets.box, crateMat, 0.3, 0.22, 0.36, 0.28, 0.37, 0.08));
+    group.add(part(assets.box, crateMat, 0.26, 0.18, 0.32, 0.3, 0.57, -0.06));
+    const flag = part(assets.cone, accentMat, 0.09, 0.3, 0.02, 0.02, 1.08, 0);
+    flag.rotation.z = Math.PI / 2;
+    group.add(flag);
+  } else {
+    // 貨船：船艙＋煙囪（煙囪色變化）＋桅杆旗。
+    group.add(part(assets.box, assets.white, 0.55, 0.34, 0.44, -0.22, 0.44, 0));
+    group.add(part(assets.box, assets.glass, 0.57, 0.13, 0.46, -0.22, 0.52, 0));
+    group.add(part(assets.box, accentMat, 0.62, 0.07, 0.5, -0.22, 0.65, 0));
+    group.add(part(assets.cylinder, pick(rng, [assets.dark, accentMat]), 0.09, 0.34, 0.09, -0.48, 0.78, 0));
+    group.add(part(assets.cylinder, assets.wood, 0.025, 0.72, 0.025, 0.28, 0.6, 0));
+    const flag = part(assets.cone, accentMat, 0.1, 0.34, 0.02, 0.45, 0.88, 0);
+    flag.rotation.z = Math.PI / 2;
+    group.add(flag);
+  }
   return { group, rotor: null, propeller: null, flame: null };
 }
 
-/** 直升機（1~3%）：紅色機身、主旋翼＋尾旋翼。面向 +X。 */
-function buildHeli(assets: Assets): VehicleRig {
+/** 直升機（1~3%）：機身/尾桁配色變化、主旋翼＋尾旋翼。面向 +X。 */
+function buildHeli(assets: Assets, rng: () => number): VehicleRig {
   const group = new THREE.Group();
-  const body = part(assets.sphere, assets.red, 0.52, 0.36, 0.36, 0.05, 0, 0);
+  const bodyMat = cachedStd(assets, pick(rng, ["#d92b3a", "#e04a3a", "#c93a54", "#e0672f", "#d64541"]), 0.55);
+  const accentMat = cachedStd(assets, pick(rng, ["#a11d29", "#f2c14e", "#2b3238", "#f4f6f8"]), 0.6);
+  const body = part(assets.sphere, bodyMat, 0.52, 0.36, 0.36, 0.05, 0, 0);
   group.add(body);
+  // 機身側條紋。
+  const stripe = part(assets.sphere, accentMat, 0.53, 0.13, 0.37, 0.02, -0.1, 0);
+  group.add(stripe);
   const cockpit = part(assets.sphere, assets.glass, 0.34, 0.28, 0.3, 0.34, 0.04, 0);
   group.add(cockpit);
   // 尾桁＋尾翼。
-  const boom = part(assets.cylinder, assets.redDark, 0.07, 0.85, 0.07, -0.72, 0.1, 0);
+  const boom = part(assets.cylinder, accentMat, 0.07, 0.85, 0.07, -0.72, 0.1, 0);
   boom.rotation.z = Math.PI / 2 - 0.12;
   group.add(boom);
-  group.add(part(assets.box, assets.redDark, 0.16, 0.34, 0.04, -1.12, 0.22, 0));
-  // 主旋翼（旋轉）＋模糊圓盤。
+  group.add(part(assets.box, accentMat, 0.16, 0.34, 0.04, -1.12, 0.22, 0));
+  // 主旋翼（旋轉，長度微差）＋模糊圓盤。
+  const rotorLen = 1.72 + rng() * 0.36;
   const rotor = new THREE.Group();
   rotor.position.set(0.02, 0.46, 0);
-  rotor.add(part(assets.box, assets.dark, 1.9, 0.025, 0.11, 0, 0, 0));
-  rotor.add(part(assets.box, assets.dark, 0.11, 0.025, 1.9, 0, 0, 0));
+  rotor.add(part(assets.box, assets.dark, rotorLen, 0.025, 0.11, 0, 0, 0));
+  rotor.add(part(assets.box, assets.dark, 0.11, 0.025, rotorLen, 0, 0, 0));
   group.add(rotor);
   const disc = new THREE.Mesh(
-    new THREE.CircleGeometry(0.98, 28),
+    new THREE.CircleGeometry(rotorLen / 2, 28),
     new THREE.MeshBasicMaterial({
       color: 0xffffff,
       transparent: true,
@@ -509,50 +680,64 @@ function buildHeli(assets: Assets): VehicleRig {
   return { group, rotor, propeller: null, flame: null };
 }
 
-/** 戰鬥機（3~6%）：後掠翼＋尾焰。面向 +X。 */
-function buildJet(assets: Assets): VehicleRig {
+/** 戰鬥機（3~6%）：塗裝/尾翼色/尾焰色變化。面向 +X。 */
+function buildJet(assets: Assets, rng: () => number): VehicleRig {
   const group = new THREE.Group();
-  const fuselage = part(assets.cylinder, assets.metal, 0.2, 1.5, 0.2, -0.1, 0, 0);
+  const fuselageMat = cachedStd(assets, pick(rng, ["#8a94a0", "#7d8a99", "#9aa3ad", "#6f7d8c"]), 0.45, { metalness: 0.55 });
+  const accentMat = cachedStd(assets, pick(rng, ["#a11d29", "#c0392b", "#8e2a4a", "#d35400", "#7d3c98"]), 0.6);
+  const canopyMat = cachedStd(assets, pick(rng, ["#bfe6f5", "#a8d8ea", "#f6d8a8"]), 0.25, { metalness: 0.3 });
+  const fuselage = part(assets.cylinder, fuselageMat, 0.2, 1.5, 0.2, -0.1, 0, 0);
   fuselage.rotation.z = Math.PI / 2;
   group.add(fuselage);
-  const nose = part(assets.cone, assets.red, 0.2, 0.62, 0.2, 0.95, 0, 0);
+  const nose = part(assets.cone, accentMat, 0.2, 0.62, 0.2, 0.95, 0, 0);
   nose.rotation.z = -Math.PI / 2;
   group.add(nose);
-  const canopy = part(assets.sphere, assets.glass, 0.34, 0.16, 0.17, 0.38, 0.15, 0);
+  const canopy = part(assets.sphere, canopyMat, 0.34, 0.16, 0.17, 0.38, 0.15, 0);
   group.add(canopy);
-  // 主翼（後掠）＋尾翼。
+  // 主翼（後掠角度微差）＋尾翼。
+  const sweep = 0.42 + rng() * 0.2;
   for (const side of [-1, 1]) {
-    const wing = part(assets.box, assets.redDark, 0.62, 0.045, 0.85, -0.28, -0.03, side * 0.52);
-    wing.rotation.y = side * 0.5;
+    const wing = part(assets.box, accentMat, 0.62, 0.045, 0.85, -0.28, -0.03, side * 0.52);
+    wing.rotation.y = side * sweep;
     group.add(wing);
-    const tail = part(assets.box, assets.redDark, 0.34, 0.04, 0.44, -0.82, 0.05, side * 0.3);
+    const tail = part(assets.box, accentMat, 0.34, 0.04, 0.44, -0.82, 0.05, side * 0.3);
     tail.rotation.y = side * 0.45;
     group.add(tail);
   }
-  group.add(part(assets.box, assets.red, 0.36, 0.42, 0.045, -0.8, 0.22, 0));
-  // 尾焰（閃爍）。
-  const flame = part(assets.cone, assets.flameOuter, 0.16, 0.62, 0.16, -1.18, 0, 0) as THREE.Mesh;
+  group.add(part(assets.box, accentMat, 0.36, 0.42, 0.045, -0.8, 0.22, 0));
+  // 尾焰（顏色變化、閃爍）。
+  const [flameColor] = pick(rng, FLAME_PAIRS);
+  const flame = part(assets.cone, cachedBasic(assets, flameColor, 0.85), 0.16, 0.62, 0.16, -1.18, 0, 0) as THREE.Mesh;
   flame.rotation.z = Math.PI / 2;
   flame.castShadow = false;
   group.add(flame);
   return { group, rotor: null, propeller: null, flame };
 }
 
-/** 火箭（6% 以上）：白身紅頭＋尾焰，朝上。 */
-function buildRocket(assets: Assets): VehicleRig {
+/** 火箭（6% 以上）：箭身條紋/尾翼數/尾焰色變化，朝上。 */
+function buildRocket(assets: Assets, rng: () => number): VehicleRig {
   const group = new THREE.Group();
-  group.add(part(assets.cylinder, assets.white, 0.3, 1.25, 0.3, 0, 0.1, 0));
-  group.add(part(assets.cone, assets.red, 0.3, 0.62, 0.3, 0, 1.03, 0));
-  group.add(part(assets.cylinder, assets.red, 0.315, 0.16, 0.315, 0, -0.42, 0));
-  // 舷窗。
-  const win = part(assets.sphere, assets.glass, 0.13, 0.13, 0.06, 0, 0.42, 0.27);
-  group.add(win);
-  // 尾翼三片。
-  for (let i = 0; i < 3; i++) {
-    const angle = (i / 3) * Math.PI * 2 + 0.5;
+  const bodyMat = cachedStd(assets, pick(rng, ["#f4f6f8", "#fdf3e3", "#e8ecef", "#fdecea"]), 0.6);
+  const accentMat = cachedStd(assets, pick(rng, ["#d92b3a", "#e0672f", "#c2185b", "#17877b"]), 0.55);
+  group.add(part(assets.cylinder, bodyMat, 0.3, 1.25, 0.3, 0, 0.1, 0));
+  group.add(part(assets.cone, accentMat, 0.3, 0.62, 0.3, 0, 1.03, 0));
+  // 箭身條紋 1–3 道。
+  const stripes = 1 + Math.floor(rng() * 3);
+  for (let i = 0; i < stripes; i++) {
+    group.add(part(assets.cylinder, accentMat, 0.315, 0.13, 0.315, 0, -0.42 + i * 0.34, 0));
+  }
+  // 舷窗 1–2 個。
+  const windows = 1 + Math.floor(rng() * 2);
+  for (let i = 0; i < windows; i++) {
+    group.add(part(assets.sphere, assets.glass, 0.13, 0.13, 0.06, 0, 0.42 - i * 0.34, 0.27));
+  }
+  // 尾翼 3–4 片。
+  const fins = 3 + Math.floor(rng() * 2);
+  for (let i = 0; i < fins; i++) {
+    const angle = (i / fins) * Math.PI * 2 + 0.5;
     const fin = part(
       assets.box,
-      assets.redDark,
+      accentMat,
       0.3,
       0.52,
       0.05,
@@ -564,48 +749,77 @@ function buildRocket(assets: Assets): VehicleRig {
     fin.rotation.z = Math.cos(angle) * 0.25;
     group.add(fin);
   }
-  // 尾焰（外橘內黃，閃爍）。
-  const flame = part(assets.cone, assets.flameOuter, 0.26, 0.95, 0.26, 0, -1.05, 0) as THREE.Mesh;
+  // 尾焰（顏色變化、閃爍）。
+  const [flameOuterColor, flameInnerColor] = pick(rng, FLAME_PAIRS);
+  const flame = part(assets.cone, cachedBasic(assets, flameOuterColor, 0.85), 0.26, 0.95, 0.26, 0, -1.05, 0) as THREE.Mesh;
   flame.rotation.x = Math.PI;
   flame.castShadow = false;
   group.add(flame);
-  const inner = part(assets.cone, assets.flameInner, 0.15, 0.62, 0.15, 0, -0.9, 0);
+  const inner = part(assets.cone, cachedBasic(assets, flameInnerColor, 0.95), 0.15, 0.62, 0.15, 0, -0.9, 0);
   inner.rotation.x = Math.PI;
   inner.castShadow = false;
   group.add(inner);
   return { group, rotor: null, propeller: null, flame };
 }
 
-/** 潛水艇（下跌）：綠色艇身、指揮塔、舷窗燈、螺旋槳。面向 +X。 */
-function buildSub(assets: Assets, bucket: number): VehicleRig {
+const SUB_HULLS: readonly (readonly string[])[] = [
+  ["#2f9e7e", "#35a06b", "#2a8f8f", "#3aa655"],
+  ["#1f7a63", "#1e7a52", "#176b6e", "#257a4a"],
+  ["#14532f", "#0f4a3a", "#175433", "#0d3f4a"],
+];
+
+/** 潛水艇（下跌）：艇身色（深度級內變化）/條紋/燈色/帆罩形狀變化。面向 +X。 */
+function buildSub(assets: Assets, bucket: number, rng: () => number): VehicleRig {
   const group = new THREE.Group();
-  const hull = assets.subMats[bucket] ?? assets.subMats[0];
-  if (!hull) return { group, rotor: null, propeller: null, flame: null };
-  const body = part(assets.sphere, hull, 1.05, 0.36, 0.36, 0, 0, 0);
+  const hull = cachedStd(assets, pick(rng, SUB_HULLS[bucket] ?? SUB_HULLS[0] as readonly string[]), 0.55 + bucket * 0.05);
+  const accentMat = cachedStd(assets, pick(rng, ["#f2c14e", "#e07a3f", "#cfd8dc", "#64b6ac", "#d9a441"]), 0.6);
+  const lampColor = pick(rng, ["#ffdf6b", "#ffd1a9", "#bfe6f5", "#c5f0c0"]);
+  const lampMat = cachedStd(assets, "#e8d9a0", 0.4, { emissive: lampColor, emissiveIntensity: 0.5 });
+  // 艇身長寬微差。
+  const hullLen = 0.98 + rng() * 0.16;
+  const girth = 0.34 + rng() * 0.05;
+  const body = part(assets.sphere, hull, hullLen, girth, girth, 0, 0, 0);
   group.add(body);
-  // 黃色條紋＋指揮塔＋潛望鏡。
-  const stripe = part(assets.cylinder, assets.subAccent, 0.365, 0.16, 0.365, 0.42, 0, 0);
-  stripe.rotation.z = Math.PI / 2;
-  group.add(stripe);
-  group.add(part(assets.box, hull, 0.52, 0.34, 0.3, 0.08, 0.42, 0));
-  group.add(part(assets.cylinder, assets.metal, 0.035, 0.34, 0.035, 0.16, 0.72, 0));
-  group.add(part(assets.box, assets.metal, 0.16, 0.07, 0.07, 0.22, 0.88, 0));
-  // 舷窗燈（兩側）。
+  // 條紋 1–2 道，位置變化。
+  const stripes = 1 + Math.floor(rng() * 2);
+  for (let i = 0; i < stripes; i++) {
+    const stripe = part(assets.cylinder, accentMat, girth + 0.005, 0.15, girth + 0.005, 0.42 - i * 0.62, 0, 0);
+    stripe.rotation.z = Math.PI / 2;
+    group.add(stripe);
+  }
+  // 帆罩（指揮塔）三種形狀＋潛望鏡高度變化。
+  const towerType = Math.floor(rng() * 3);
+  if (towerType === 0) {
+    group.add(part(assets.box, hull, 0.52, 0.34, 0.3, 0.08, girth + 0.06, 0));
+  } else if (towerType === 1) {
+    const tower = part(assets.cylinder, hull, 0.24, 0.42, 0.24, 0.08, girth + 0.1, 0);
+    group.add(tower);
+    group.add(part(assets.sphere, hull, 0.24, 0.12, 0.24, 0.08, girth + 0.31, 0));
+  } else {
+    group.add(part(assets.box, hull, 0.72, 0.22, 0.28, 0.02, girth + 0.02, 0));
+    group.add(part(assets.box, accentMat, 0.74, 0.06, 0.3, 0.02, girth + 0.15, 0));
+  }
+  const periscopeH = 0.26 + rng() * 0.2;
+  group.add(part(assets.cylinder, assets.metal, 0.035, periscopeH, 0.035, 0.16, girth + 0.24 + periscopeH / 2, 0));
+  group.add(part(assets.box, assets.metal, 0.16, 0.07, 0.07, 0.22, girth + 0.28 + periscopeH, 0));
+  // 舷窗燈（兩側，數量變化）。
+  const portCount = 3 + Math.floor(rng() * 3);
   for (const side of [-1, 1]) {
-    for (const wx of [-0.45, -0.05, 0.68]) {
-      const port = part(assets.sphere, assets.lamp, 0.07, 0.07, 0.035, wx, 0.02, side * 0.345);
+    for (let i = 0; i < portCount; i++) {
+      const wx = -0.5 + (i / Math.max(1, portCount - 1)) * 1.15;
+      const port = part(assets.sphere, lampMat, 0.07, 0.07, 0.035, wx, 0.02, side * (girth - 0.015));
       port.castShadow = false;
       group.add(port);
     }
   }
-  // 艏燈＋光束（深處更明顯）。
-  const lampMesh = part(assets.sphere, assets.lamp, 0.09, 0.09, 0.09, 1.02, -0.05, 0);
+  // 艏燈＋光束（深處更明顯，燈色跟著變化）。
+  const lampMesh = part(assets.sphere, lampMat, 0.09, 0.09, 0.09, hullLen - 0.03, -0.05, 0);
   lampMesh.castShadow = false;
   group.add(lampMesh);
   const beam = new THREE.Mesh(
     new THREE.ConeGeometry(0.55, 1.7, 18, 1, true),
     new THREE.MeshBasicMaterial({
-      color: 0xfff0b3,
+      color: lampColor,
       transparent: true,
       opacity: 0.04 + bucket * 0.03,
       depthWrite: false,
@@ -613,33 +827,438 @@ function buildSub(assets: Assets, bucket: number): VehicleRig {
     }),
   );
   beam.rotation.z = Math.PI / 2;
-  beam.position.set(1.85, -0.08, 0);
+  beam.position.set(hullLen + 0.8, -0.08, 0);
   beam.renderOrder = 2;
   group.add(beam);
-  // 尾舵＋螺旋槳（旋轉）。
-  group.add(part(assets.box, hull, 0.3, 0.62, 0.05, -1.02, 0.12, 0));
-  group.add(part(assets.box, hull, 0.3, 0.05, 0.62, -1.02, 0, 0));
+  // 尾舵＋螺旋槳（旋轉，顏色跟條紋）。
+  group.add(part(assets.box, hull, 0.3, 0.62, 0.05, -hullLen + 0.03, 0.12, 0));
+  group.add(part(assets.box, hull, 0.3, 0.05, 0.62, -hullLen + 0.03, 0, 0));
   const propeller = new THREE.Group();
-  propeller.position.set(-1.22, 0, 0);
-  propeller.add(part(assets.box, assets.subAccent, 0.04, 0.62, 0.12, 0, 0, 0));
-  propeller.add(part(assets.box, assets.subAccent, 0.04, 0.12, 0.62, 0, 0, 0));
+  propeller.position.set(-hullLen - 0.17, 0, 0);
+  propeller.add(part(assets.box, accentMat, 0.04, 0.62, 0.12, 0, 0, 0));
+  propeller.add(part(assets.box, accentMat, 0.04, 0.12, 0.62, 0, 0, 0));
   group.add(propeller);
   return { group, rotor: null, propeller, flame: null };
 }
 
-function buildVehicle(assets: Assets, kind: VehicleKind, bucket: number): VehicleRig {
+/**
+ * 產業主題配件（證交所 33 類＋ETF／其他）：載具分級不變（漲跌決定
+ * 船/直升機/戰鬥機/火箭/潛水艇），產業類別決定掛在載具側上方的
+ * 主題物件，一眼同時讀到漲跌程度與股票身分。簡單幾何、低面數，
+ * 每件約 1.1 單位見方、原點置中，材質走快取共用；緩慢旋轉讓
+ * 各角度都看得出形狀。查無分類（null）用 ETF 籃子配件。
+ */
+function buildIndustryAccessory(assets: Assets, industryCode: string | null): THREE.Group {
+  const group = new THREE.Group();
+  const mat = (color: string, roughness = 0.65) => cachedStd(assets, color, roughness);
+  const glow = (color: string) =>
+    cachedStd(assets, color, 0.4, { emissive: color, emissiveIntensity: 0.45 });
+  const add = (
+    geo: THREE.BufferGeometry,
+    material: THREE.Material,
+    sx: number,
+    sy: number,
+    sz: number,
+    x = 0,
+    y = 0,
+    z = 0,
+  ): Mesh => {
+    const mesh = part(geo, material, sx, sy, sz, x, y, z);
+    group.add(mesh);
+    return mesh;
+  };
+  const { box, cylinder, sphere, cone, torus } = assets;
+
+  switch (industryCode) {
+    case "01": // 水泥工業：筒倉
+      add(cylinder, mat("#b8c0c7"), 0.34, 0.92, 0.34, 0, -0.08);
+      add(cone, mat("#7d8a99"), 0.4, 0.34, 0.4, 0, 0.55);
+      add(cylinder, mat("#e0672f"), 0.355, 0.14, 0.355, 0, 0.12);
+      break;
+    case "02": // 食品工業：餐盒
+      add(box, mat("#e07a3f"), 0.92, 0.34, 0.68, 0, -0.18);
+      add(box, mat("#f4f6f8"), 0.98, 0.12, 0.74, 0, 0.05);
+      add(sphere, mat("#7fb069"), 0.17, 0.12, 0.17, -0.24, 0.16);
+      add(sphere, mat("#d92b3a"), 0.15, 0.11, 0.15, 0.08, 0.16);
+      add(sphere, mat("#f2c14e"), 0.14, 0.1, 0.14, 0.34, 0.15);
+      break;
+    case "03": // 塑膠工業：塑膠瓶
+      add(cylinder, mat("#4fc3f7", 0.35), 0.3, 0.72, 0.3, 0, -0.18);
+      add(cone, mat("#4fc3f7", 0.35), 0.3, 0.3, 0.3, 0, 0.33);
+      add(cylinder, mat("#d92b3a"), 0.14, 0.18, 0.14, 0, 0.56);
+      add(cylinder, mat("#f4f6f8"), 0.315, 0.3, 0.315, 0, -0.2);
+      break;
+    case "04": // 紡織纖維：線軸
+      add(cylinder, mat("#c2185b"), 0.3, 0.66, 0.3);
+      add(cylinder, mat("#a97c50", 0.9), 0.42, 0.12, 0.42, 0, 0.4);
+      add(cylinder, mat("#a97c50", 0.9), 0.42, 0.12, 0.42, 0, -0.4);
+      add(cylinder, mat("#f2b8c6"), 0.315, 0.12, 0.315, 0, 0.14);
+      add(cylinder, mat("#f2b8c6"), 0.315, 0.12, 0.315, 0, -0.14);
+      break;
+    case "05": { // 電機機械：齒輪
+      const gear = mat("#8a94a0", 0.45);
+      const disc = add(cylinder, gear, 0.38, 0.2, 0.38);
+      disc.rotation.x = Math.PI / 2;
+      for (let i = 0; i < 8; i++) {
+        const angle = (i / 8) * Math.PI * 2;
+        const tooth = add(box, gear, 0.17, 0.24, 0.2, Math.cos(angle) * 0.46, Math.sin(angle) * 0.46);
+        tooth.rotation.z = angle - Math.PI / 2;
+      }
+      const hub = add(cylinder, mat("#2b3238"), 0.15, 0.24, 0.15);
+      hub.rotation.x = Math.PI / 2;
+      break;
+    }
+    case "06": { // 電器電纜：閃電
+      const bolt = add(assets.bolt, cachedStd(assets, "#f7c948", 0.4, {
+        emissive: "#f7c948",
+        emissiveIntensity: 0.5,
+        side: THREE.DoubleSide,
+      }), 1.25, 1.25, 1);
+      bolt.castShadow = false;
+      break;
+    }
+    case "08": // 玻璃陶瓷：花瓶
+      add(sphere, mat("#7fb3d5", 0.3), 0.36, 0.44, 0.36, 0, -0.16);
+      add(cylinder, mat("#7fb3d5", 0.3), 0.17, 0.36, 0.17, 0, 0.34);
+      add(torus, mat("#4a90c4", 0.3), 0.18, 0.18, 0.18, 0, 0.52).rotation.x = Math.PI / 2;
+      add(sphere, mat("#fb7185"), 0.13, 0.13, 0.13, 0.1, 0.62);
+      break;
+    case "09": { // 造紙工業：紙捲
+      const roll = add(cylinder, mat("#f4f6f8", 0.85), 0.38, 0.72, 0.38);
+      roll.rotation.z = Math.PI / 2;
+      const core = add(cylinder, mat("#a97c50", 0.9), 0.14, 0.76, 0.14);
+      core.rotation.z = Math.PI / 2;
+      add(box, mat("#fdfdfd", 0.85), 0.62, 0.5, 0.03, 0.06, -0.5, 0.3);
+      break;
+    }
+    case "10": // 鋼鐵工業：H 型鋼樑
+      add(box, mat("#6f7d8c", 0.45), 1.0, 0.16, 0.52, 0, 0.36);
+      add(box, mat("#6f7d8c", 0.45), 1.0, 0.16, 0.52, 0, -0.36);
+      add(box, mat("#55636f", 0.45), 1.0, 0.6, 0.14);
+      break;
+    case "11": { // 橡膠工業：輪胎
+      add(torus, mat("#2b3238", 0.9), 0.42, 0.42, 0.42);
+      const hub = add(cylinder, mat("#b8c0c7", 0.45), 0.2, 0.22, 0.2);
+      hub.rotation.x = Math.PI / 2;
+      for (let i = 0; i < 5; i++) {
+        const angle = (i / 5) * Math.PI * 2;
+        add(sphere, mat("#8a94a0", 0.45), 0.055, 0.055, 0.055, Math.cos(angle) * 0.13, Math.sin(angle) * 0.13, 0.12);
+      }
+      break;
+    }
+    case "12": // 汽車工業：小汽車
+      add(box, mat("#d92b3a", 0.5), 1.04, 0.3, 0.52, 0, -0.14);
+      add(box, mat("#bfe6f5", 0.3), 0.52, 0.3, 0.48, -0.06, 0.16);
+      add(box, mat("#a11d29", 0.5), 0.58, 0.09, 0.52, -0.06, 0.35);
+      for (const wx of [-0.34, 0.34]) {
+        for (const wz of [-0.27, 0.27]) {
+          const wheel = add(cylinder, mat("#2b3238", 0.9), 0.15, 0.1, 0.15, wx, -0.36, wz);
+          wheel.rotation.x = Math.PI / 2;
+        }
+      }
+      break;
+    case "14": { // 建材營造：吊車
+      const crane = mat("#f2a541", 0.6);
+      add(box, crane, 0.14, 1.05, 0.14, -0.34, 0);
+      add(box, crane, 1.06, 0.12, 0.12, 0.08, 0.52);
+      add(box, mat("#2b3238"), 0.24, 0.2, 0.2, -0.42, 0.36);
+      const cable = add(cylinder, mat("#2b3238"), 0.02, 0.52, 0.02, 0.48, 0.24);
+      cable.castShadow = false;
+      add(box, mat("#b8c0c7"), 0.3, 0.24, 0.3, 0.48, -0.12);
+      add(box, crane, 0.44, 0.1, 0.3, -0.34, -0.56);
+      break;
+    }
+    case "15": { // 航運業：錨
+      const anchor = mat("#3a5a78", 0.5);
+      add(torus, anchor, 0.15, 0.15, 0.15, 0, 0.48);
+      add(cylinder, anchor, 0.055, 0.88, 0.055, 0, -0.02);
+      const cross = add(cylinder, anchor, 0.045, 0.56, 0.045, 0, 0.24);
+      cross.rotation.z = Math.PI / 2;
+      for (const side of [-1, 1]) {
+        const arm = add(box, anchor, 0.52, 0.1, 0.1, side * 0.24, -0.42);
+        arm.rotation.z = side * 0.55;
+        const fluke = add(cone, anchor, 0.15, 0.3, 0.08, side * 0.46, -0.26);
+        fluke.rotation.z = side * -0.5;
+      }
+      break;
+    }
+    case "16": { // 觀光餐旅：行李箱
+      add(box, mat("#2a9d8f", 0.6), 0.72, 0.92, 0.34, 0, -0.06);
+      add(box, mat("#f2c14e"), 0.74, 0.14, 0.36, 0, 0.12);
+      add(box, mat("#f2c14e"), 0.74, 0.14, 0.36, 0, -0.3);
+      const handle = add(torus, mat("#2b3238"), 0.18, 0.18, 0.18, 0, 0.48);
+      handle.scale.z = 0.35;
+      for (const wx of [-0.24, 0.24]) {
+        add(sphere, mat("#2b3238", 0.9), 0.09, 0.09, 0.09, wx, -0.58);
+      }
+      break;
+    }
+    case "17": { // 金融保險：金幣堆
+      const gold = mat("#f2c14e", 0.35);
+      const coin = add(cylinder, gold, 0.4, 0.13, 0.4, 0, 0.22);
+      coin.rotation.x = Math.PI / 2 - 0.18;
+      const ring = add(torus, mat("#d9a441", 0.35), 0.27, 0.27, 0.27, 0, 0.24, 0.05);
+      ring.rotation.x = -0.18;
+      add(cylinder, gold, 0.34, 0.12, 0.34, -0.14, -0.34);
+      add(cylinder, mat("#d9a441", 0.35), 0.3, 0.12, 0.3, 0.2, -0.46);
+      break;
+    }
+    case "18": { // 貿易百貨：購物袋
+      add(box, mat("#e0672f", 0.7), 0.74, 0.86, 0.4, 0, -0.1);
+      add(box, mat("#f4f6f8"), 0.76, 0.16, 0.42, 0, 0.22);
+      const handle = add(torus, mat("#a11d29"), 0.22, 0.22, 0.22, 0, 0.42);
+      handle.scale.z = 0.3;
+      add(sphere, mat("#f4f6f8"), 0.13, 0.13, 0.05, 0, -0.14, 0.21);
+      break;
+    }
+    case "21": { // 化學工業：燒瓶（錐形瓶身，寬底窄口）
+      add(cone, mat("#64b6ac", 0.3), 0.44, 0.78, 0.44, 0, -0.16);
+      add(cylinder, mat("#64b6ac", 0.3), 0.13, 0.4, 0.13, 0, 0.4);
+      add(cylinder, mat("#2a9d8f", 0.4), 0.36, 0.3, 0.36, 0, -0.38);
+      add(sphere, glow("#bfe6f5"), 0.09, 0.09, 0.09, 0.16, 0.68);
+      add(sphere, glow("#bfe6f5"), 0.065, 0.065, 0.065, -0.1, 0.8);
+      break;
+    }
+    case "22": // 生技醫療：醫療十字
+      add(box, mat("#f4f6f8", 0.55), 0.92, 0.92, 0.2);
+      add(box, mat("#d92b3a", 0.5), 0.26, 0.68, 0.1, 0, 0, 0.13);
+      add(box, mat("#d92b3a", 0.5), 0.68, 0.26, 0.1, 0, 0, 0.13);
+      break;
+    case "23": { // 油電燃氣：油桶＋火焰
+      add(cylinder, mat("#37474f", 0.6), 0.34, 0.84, 0.34, 0, -0.14);
+      add(cylinder, mat("#f2a541"), 0.355, 0.12, 0.355, 0, 0.08);
+      add(cylinder, mat("#f2a541"), 0.355, 0.12, 0.355, 0, -0.36);
+      const flame = add(cone, glow("#f07d1a"), 0.18, 0.44, 0.18, 0, 0.52);
+      flame.castShadow = false;
+      const inner = add(cone, glow("#ffd23f"), 0.1, 0.3, 0.1, 0, 0.48);
+      inner.castShadow = false;
+      break;
+    }
+    case "24": { // 半導體業：晶片
+      add(box, mat("#263238", 0.5), 0.78, 0.78, 0.16);
+      add(box, mat("#4fc3f7", 0.4), 0.42, 0.42, 0.06, 0, 0, 0.1);
+      const pin = mat("#cfd8dc", 0.4);
+      for (let i = 0; i < 4; i++) {
+        const offset = -0.3 + i * 0.2;
+        add(box, pin, 0.09, 0.2, 0.08, offset, 0.48);
+        add(box, pin, 0.09, 0.2, 0.08, offset, -0.48);
+        add(box, pin, 0.2, 0.09, 0.08, 0.48, offset);
+        add(box, pin, 0.2, 0.09, 0.08, -0.48, offset);
+      }
+      break;
+    }
+    case "25": // 電腦及週邊設備：螢幕＋鍵盤
+      add(box, mat("#2b3238", 0.5), 0.98, 0.66, 0.09, 0, 0.18);
+      add(box, glow("#4a90c4"), 0.86, 0.54, 0.04, 0, 0.18, 0.05);
+      add(box, mat("#2b3238", 0.5), 0.14, 0.26, 0.08, 0, -0.28);
+      add(box, mat("#8a94a0", 0.5), 0.86, 0.08, 0.34, 0, -0.48, 0.1);
+      break;
+    case "26": { // 光電業：燈泡
+      const bulb = add(sphere, glow("#ffd23f"), 0.36, 0.42, 0.36, 0, 0.14);
+      bulb.castShadow = false;
+      add(cylinder, mat("#8a94a0", 0.45), 0.17, 0.26, 0.17, 0, -0.4);
+      add(cylinder, mat("#5d6871", 0.45), 0.13, 0.12, 0.13, 0, -0.58);
+      for (let i = 0; i < 6; i++) {
+        const angle = (i / 6) * Math.PI * 2 + 0.3;
+        const ray = add(box, glow("#f7c948"), 0.05, 0.2, 0.05, Math.cos(angle) * 0.52, 0.14 + Math.sin(angle) * 0.52);
+        ray.rotation.z = angle - Math.PI / 2;
+        ray.castShadow = false;
+      }
+      break;
+    }
+    case "27": { // 通信網路業：衛星碟
+      const dish = add(cone, mat("#cfd8dc", 0.5), 0.52, 0.34, 0.52, 0, 0.22);
+      dish.rotation.x = Math.PI + 0.7;
+      add(cylinder, mat("#5d6871", 0.5), 0.07, 0.62, 0.07, 0, -0.32);
+      add(box, mat("#5d6871", 0.5), 0.52, 0.1, 0.4, 0, -0.62);
+      const arm = add(cylinder, mat("#2b3238"), 0.03, 0.55, 0.03, 0, 0.34, 0.22);
+      arm.rotation.x = 0.9;
+      add(sphere, glow("#4fc3f7"), 0.09, 0.09, 0.09, 0, 0.44, 0.42);
+      break;
+    }
+    case "28": { // 電子零組件業：電路板
+      add(box, mat("#1e7a52", 0.6), 0.98, 0.78, 0.1);
+      add(box, mat("#263238", 0.5), 0.36, 0.28, 0.1, -0.18, 0.1, 0.09);
+      const cap1 = add(cylinder, mat("#4a90c4", 0.45), 0.11, 0.3, 0.11, 0.3, 0.16, 0.14);
+      cap1.rotation.x = Math.PI / 2;
+      const cap2 = add(cylinder, mat("#f2c14e", 0.45), 0.09, 0.24, 0.09, 0.32, -0.18, 0.12);
+      cap2.rotation.x = Math.PI / 2;
+      const trace = glow("#a7f3d0");
+      add(box, trace, 0.7, 0.045, 0.03, 0, -0.3, 0.07).castShadow = false;
+      add(box, trace, 0.045, 0.5, 0.03, -0.38, -0.05, 0.07).castShadow = false;
+      break;
+    }
+    case "29": // 電子通路業：紙箱
+      add(box, mat("#c99a63", 0.9), 0.88, 0.78, 0.72, 0, -0.08);
+      add(box, mat("#a97c50", 0.9), 0.9, 0.14, 0.2, 0, 0.34);
+      add(box, mat("#f4f6f8", 0.85), 0.34, 0.26, 0.04, 0.12, -0.06, 0.38);
+      add(box, mat("#d92b3a"), 0.36, 0.08, 0.04, 0.12, 0.02, 0.4);
+      break;
+    case "30": { // 資訊服務業：程式括號 </>
+      const bracket = glow("#4fc3f7");
+      for (const side of [-1, 1]) {
+        const top = add(box, bracket, 0.42, 0.13, 0.13, side * 0.34, 0.2);
+        top.rotation.z = side * -0.72;
+        const bottom = add(box, bracket, 0.42, 0.13, 0.13, side * 0.34, -0.2);
+        bottom.rotation.z = side * 0.72;
+      }
+      const slash = add(box, glow("#f2c14e"), 0.12, 0.82, 0.12);
+      slash.rotation.z = 0.42;
+      break;
+    }
+    case "31": { // 其他電子業：電路節點
+      add(sphere, glow("#7c6ff0"), 0.2, 0.2, 0.2);
+      const nodeMat = mat("#5d6871", 0.5);
+      const ends: [number, number][] = [[-0.46, 0.36], [0.48, 0.3], [0.02, -0.5]];
+      for (const [ex, ey] of ends) {
+        const len = Math.hypot(ex, ey);
+        const arm = add(cylinder, nodeMat, 0.04, len, 0.04, ex / 2, ey / 2);
+        arm.rotation.z = Math.atan2(ey, ex) - Math.PI / 2;
+        add(sphere, glow("#4fc3f7"), 0.13, 0.13, 0.13, ex, ey);
+      }
+      break;
+    }
+    case "32": // 文化創意業：調色盤
+      add(sphere, mat("#e8dcc8", 0.8), 0.52, 0.42, 0.1);
+      add(sphere, mat("#d92b3a"), 0.11, 0.11, 0.06, -0.26, 0.18, 0.1);
+      add(sphere, mat("#f2c14e"), 0.11, 0.11, 0.06, 0.02, 0.28, 0.1);
+      add(sphere, mat("#4a90c4"), 0.11, 0.11, 0.06, 0.28, 0.08, 0.1);
+      add(sphere, mat("#7fb069"), 0.11, 0.11, 0.06, -0.08, -0.22, 0.1);
+      break;
+    case "33": { // 農業科技業：幼苗
+      add(sphere, mat("#8a5a3b", 0.95), 0.44, 0.18, 0.36, 0, -0.48);
+      add(cylinder, mat("#2e7d32", 0.7), 0.045, 0.72, 0.045, 0, -0.08);
+      const leafL = add(sphere, mat("#43a047", 0.7), 0.34, 0.14, 0.08, -0.26, 0.28);
+      leafL.rotation.z = 0.65;
+      const leafR = add(sphere, mat("#66bb6a", 0.7), 0.34, 0.14, 0.08, 0.26, 0.4);
+      leafR.rotation.z = -0.65;
+      break;
+    }
+    case "34": { // 電子商務業：購物車
+      add(box, mat("#4a90c4", 0.55), 0.86, 0.48, 0.5, 0.02, 0.08);
+      add(box, mat("#bfe6f5", 0.55), 0.88, 0.12, 0.52, 0.02, 0.34);
+      const handle = add(cylinder, mat("#2b3238"), 0.04, 0.44, 0.04, -0.52, 0.3);
+      handle.rotation.x = Math.PI / 2;
+      for (const wx of [-0.3, 0.34]) {
+        const wheel = add(cylinder, mat("#2b3238", 0.9), 0.13, 0.09, 0.13, wx, -0.42);
+        wheel.rotation.x = Math.PI / 2;
+      }
+      break;
+    }
+    case "35": { // 綠能環保：風力發電機
+      add(cylinder, mat("#cfd8dc", 0.55), 0.06, 0.95, 0.06, 0, -0.22);
+      const bladeMat = mat("#f4f6f8", 0.55);
+      for (let i = 0; i < 3; i++) {
+        const angle = (i / 3) * Math.PI * 2 + 0.5;
+        const blade = add(box, bladeMat, 0.13, 0.52, 0.04, Math.cos(angle) * 0.3, 0.34 + Math.sin(angle) * 0.3, 0.08);
+        blade.rotation.z = angle - Math.PI / 2;
+      }
+      add(sphere, mat("#2a9d8f", 0.55), 0.13, 0.13, 0.13, 0, 0.34, 0.1);
+      break;
+    }
+    case "36": // 數位雲端：雲
+      add(sphere, mat("#eaf6fd", 0.7), 0.42, 0.3, 0.3, -0.24, -0.1);
+      add(sphere, mat("#ffffff", 0.7), 0.46, 0.38, 0.34, 0.14, 0.08);
+      add(sphere, mat("#d6ecfa", 0.7), 0.34, 0.26, 0.28, 0.42, -0.12);
+      add(box, mat("#eaf6fd", 0.7), 0.96, 0.24, 0.5, 0.04, -0.24);
+      break;
+    case "37": { // 運動休閒：籃球
+      add(sphere, mat("#e07a3f", 0.75), 0.46, 0.46, 0.46);
+      const seam = mat("#7a3b1e", 0.8);
+      add(torus, seam, 0.46, 0.46, 0.46).scale.set(0.46, 0.46, 0.08);
+      const vertical = add(torus, seam, 0.46, 0.46, 0.46);
+      vertical.rotation.y = Math.PI / 2;
+      vertical.scale.set(0.46, 0.46, 0.08);
+      break;
+    }
+    case "38": { // 居家生活：房子
+      add(box, mat("#f6e3c5", 0.85), 0.78, 0.62, 0.66, 0, -0.2);
+      const roof = add(cone, mat("#c94f42", 0.8), 0.68, 0.5, 0.68, 0, 0.36);
+      roof.rotation.y = Math.PI / 4;
+      add(box, mat("#8a5a3b", 0.9), 0.24, 0.4, 0.06, 0, -0.3, 0.35);
+      add(box, glow("#ffd23f"), 0.18, 0.18, 0.05, -0.24, -0.08, 0.35).castShadow = false;
+      break;
+    }
+    case "91": { // 存託憑證：證書捲軸
+      add(box, mat("#fdf6e3", 0.85), 0.84, 0.98, 0.06);
+      const topRoll = add(cylinder, mat("#e8d9a0", 0.85), 0.1, 0.92, 0.1, 0, 0.52);
+      topRoll.rotation.z = Math.PI / 2;
+      const bottomRoll = add(cylinder, mat("#e8d9a0", 0.85), 0.1, 0.92, 0.1, 0, -0.52);
+      bottomRoll.rotation.z = Math.PI / 2;
+      add(sphere, mat("#d92b3a", 0.6), 0.14, 0.14, 0.06, 0.2, -0.24, 0.06);
+      add(box, mat("#8a94a0", 0.7), 0.56, 0.07, 0.03, -0.04, 0.24, 0.05);
+      add(box, mat("#8a94a0", 0.7), 0.56, 0.07, 0.03, -0.04, 0.02, 0.05);
+      break;
+    }
+    case "20": { // 其他業：星星
+      const star = add(assets.star, cachedStd(assets, "#f2c14e", 0.45, {
+        emissive: "#f2c14e",
+        emissiveIntensity: 0.35,
+        side: THREE.DoubleSide,
+      }), 1.15, 1.15, 1);
+      star.castShadow = false;
+      break;
+    }
+    default: { // ETF／其他（或查無分類）：一籃子成分股
+      add(box, mat("#8a6d4b", 0.9), 0.92, 0.5, 0.62, 0, -0.28);
+      add(box, mat("#a97c50", 0.9), 0.98, 0.12, 0.68, 0, -0.02);
+      const handle = add(torus, mat("#6d543a", 0.9), 0.34, 0.34, 0.34, 0, 0.14);
+      handle.scale.z = 0.25;
+      add(sphere, mat("#f2c14e", 0.4), 0.17, 0.17, 0.17, -0.26, 0.1);
+      add(sphere, mat("#4fc3f7", 0.4), 0.15, 0.15, 0.15, 0.05, 0.16);
+      add(sphere, mat("#fb7185", 0.4), 0.14, 0.14, 0.14, 0.32, 0.08);
+      break;
+    }
+  }
+  return group;
+}
+
+/** 配件在各載具上的位置（側上方，避開名稱標籤與旋翼/尾焰）。 */
+const ACCESSORY_OFFSET: Record<VehicleKind, [number, number, number]> = {
+  ship: [0.86, 0.72, 0.42],
+  heli: [0.72, 0.28, 0.58],
+  jet: [0.62, 0.58, 0.48],
+  rocket: [0.66, 0.42, 0.34],
+  sub: [0.78, 0.78, 0.44],
+};
+
+function buildVehicle(
+  assets: Assets,
+  kind: VehicleKind,
+  bucket: number,
+  seed: number,
+  industryCode: string | null,
+): VehicleRig {
+  // 同一檔換分級時外觀種子不同（船型與潛水艇配色各自穩定）。
+  const kindSalt = { ship: 11, heli: 23, jet: 37, rocket: 53, sub: 71 }[kind];
+  const rng = rngFor(seed ^ (kindSalt * 2654435761));
+  let rig: VehicleRig;
   switch (kind) {
     case "ship":
-      return buildShip(assets);
+      rig = buildShip(assets, rng);
+      break;
     case "heli":
-      return buildHeli(assets);
+      rig = buildHeli(assets, rng);
+      break;
     case "jet":
-      return buildJet(assets);
+      rig = buildJet(assets, rng);
+      break;
     case "rocket":
-      return buildRocket(assets);
+      rig = buildRocket(assets, rng);
+      break;
     case "sub":
-      return buildSub(assets, bucket);
+      rig = buildSub(assets, bucket, rng);
+      break;
   }
+  // 產業主題配件：大小隨載具縮放（同屬 vehicle group），掛側上方
+  // 不遮名稱標籤；tick 裡緩慢旋轉。
+  const accessory = buildIndustryAccessory(assets, industryCode);
+  const [ax, ay, az] = ACCESSORY_OFFSET[kind];
+  accessory.position.set(ax, ay, az);
+  accessory.scale.setScalar(0.62);
+  rig.group.add(accessory);
+  rig.accessory = accessory;
+  return rig;
 }
 
 /** 簡單魚：扁身＋尾鰭（擺動）＋眼睛。面向 +X。 */
@@ -881,6 +1500,8 @@ export function Terrain3D({
         name: s.name,
         code: s.code,
         changePct: s.quote?.changePct ?? null,
+        industryCode: s.industry.code,
+        industryName: s.industry.name,
         weight:
           s.shares != null && s.quote?.price != null ? s.shares * s.quote.price : 0,
       })),
@@ -1511,8 +2132,10 @@ export function Terrain3D({
                 v.group.rotation.z = 0;
                 v.group.rotation.x = 0;
               }
-              if (v.rotor) v.rotor.rotation.y += dt * 57;
-              if (v.propeller) v.propeller.rotation.x += dt * 27;
+              // 產業配件緩慢旋轉，各角度都看得出形狀。
+              if (v.accessory) v.accessory.rotation.y += dt * 0.9;
+              if (v.rotor) v.rotor.rotation.y += dt * (50 + (node.phase % 1) * 16);
+              if (v.propeller) v.propeller.rotation.x += dt * (22 + (node.phase % 1) * 12);
               if (v.flame) {
                 const flicker = 0.88 + Math.sin(t * 26 + node.phase) * 0.16;
                 v.flame.scale.y = (node.kind === "rocket" ? 0.95 : 0.62) * flicker;
@@ -1525,9 +2148,9 @@ export function Terrain3D({
             if (!bubble.visible) return;
             const cycle = state.reducedMotion
               ? (i + 1) / 4
-              : (t * 0.22 + i / 3 + node.phase / (Math.PI * 2)) % 1;
+              : (t * node.bubbleSpeed + i / 3 + node.phase / (Math.PI * 2)) % 1;
             bubble.position.set(
-              node.x + 0.25 + Math.sin(cycle * 9 + i) * 0.09,
+              node.x + node.bubbleX + Math.sin(cycle * 9 + i + node.phase) * 0.09,
               vehicleY + 0.55 + cycle * Math.max(0.4, -vehicleY - 0.5),
               node.z + 0.12,
             );
@@ -1703,7 +2326,7 @@ export function Terrain3D({
       seen.add(item.id);
       const pos = positions[index] ?? { x: 0, z: 0 };
       const ratio = maxWeight > 0 ? item.weight / maxWeight : 0;
-      // 載具大小隨市值權重：最大持股最大。
+      // 載具大小隨市值權重。
       const scaleBase = 0.72 + 0.62 * Math.sqrt(ratio);
       const kind = kindFor(item.changePct);
       const pct = Math.abs(item.changePct ?? 0);
@@ -1787,7 +2410,7 @@ export function Terrain3D({
           leader,
           x: pos.x,
           z: pos.z,
-          yaw: ((index % 5) - 2) * 0.14,
+          yaw: (((hashCode(item.code) >> 3) % 100) / 100 - 0.5) * 0.55,
           kind,
           targetY: targetYFor(item.changePct, range.unit),
           curY: 0,
@@ -1796,7 +2419,9 @@ export function Terrain3D({
           curScale: scaleBase,
           labelStagger: (index % 3) * 0.5,
           labelKey: "",
-          phase: index * 1.37,
+          phase: (hashCode(item.code) % 628) / 100,
+          bubbleSpeed: 0.16 + ((hashCode(item.code) >> 5) % 10) * 0.02,
+          bubbleX: 0.1 + ((hashCode(item.code) >> 7) % 10) * 0.05,
         };
         state.plots.set(item.id, node);
       }
@@ -1814,7 +2439,7 @@ export function Terrain3D({
       // 載具跨分級（船/直升機/戰鬥機/火箭/潛水艇）時縮放變換：
       // 舊載具縮小退場、新載具放大登場；同級只換深度色級則直接
       // 重建換色。共用幾何/材質，移除舊載具不需逐一 dispose。
-      const vehicleKey = `${kind}:${bucket}`;
+      const vehicleKey = `${kind}:${bucket}:${hashCode(item.code)}:${item.industryCode ?? "none"}`;
       if (node.vehicleKey !== vehicleKey) {
         const kindChanged = node.vehicle != null && node.kind !== kind;
         if (kindChanged && !state.reducedMotion && node.vehicle) {
@@ -1824,7 +2449,13 @@ export function Terrain3D({
         } else if (node.vehicle) {
           node.group.remove(node.vehicle.group);
         }
-        const vehicle = buildVehicle(assets, kind, bucket);
+        const vehicle = buildVehicle(
+          assets,
+          kind,
+          bucket,
+          hashCode(item.code),
+          item.industryCode,
+        );
         node.group.add(vehicle.group);
         node.vehicle = vehicle;
         node.vehicleKey = vehicleKey;
@@ -1942,7 +2573,7 @@ export function Terrain3D({
         ref={containerRef}
         data-no-pull-refresh
         role="img"
-        aria-label={`3D 海空剖面：${plots.length} 檔持股，海平面以下下跌的股票是潛水艇、跌越多潛越深，海水越深顏色越深，有不同深度的魚；海面以上依漲幅分級，船、直升機、戰鬥機、火箭，越高越接近太空。高度與深度代表今日漲跌幅。拖曳旋轉、雙指縮放，點載具或潛水艇選取，再點一次查看詳情。`}
+        aria-label={`3D 海空剖面：${plots.length} 檔持股，海平面以下下跌的股票是潛水艇、跌越多潛越深，海水越深顏色越深，有不同深度的魚；海面以上依漲幅分級，船、直升機、戰鬥機、火箭，越高越接近太空。高度與深度代表今日漲跌幅，每艘載具旁有依證交所產業分類的主題配件（半導體晶片、航運錨、金融金幣等）。拖曳旋轉、雙指縮放，點載具或潛水艇選取，再點一次查看詳情。`}
         className="w-full touch-none overflow-hidden rounded-xl border border-[var(--border)]"
         style={{
           height: "min(62dvh, 600px)",
@@ -2000,7 +2631,7 @@ export function Terrain3D({
                 : fmtPct(selectedPlot.changePct)}
             </span>
             <div className="text-xs text-[var(--dim)]">
-              {selectedStatus} ·{" "}
+              {selectedPlot.industryName ?? "產業分類未知"} · {selectedStatus} ·{" "}
               {sortedPlots.findIndex((p) => p.id === selectedPlot.id) + 1}/
               {sortedPlots.length}
             </div>
