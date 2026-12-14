@@ -74,7 +74,7 @@ Muse 目前沒有「從 GitHub 一鍵安裝 Space」的功能；安裝與更新�
 
 ### 更新
 
-新版發布時會打版本 tag（例如 `v1.1.0`）並寫在 [CHANGELOG.md](CHANGELOG.md)。要更新時跟自己的 Muse 說：
+新版發布時會打版本 tag（例如 `v1.1.1`）並寫在 [CHANGELOG.md](CHANGELOG.md)。要更新時跟自己的 Muse 說：
 
 > 請檢查 https://github.com/KocaMio/stock-watchlist 有沒有比我目前版本（VERSION 檔）更新的 tag；如果有，依 CHANGELOG 與該 tag 的程式碼更新我的股票看盤 Space。**不要覆蓋或刪除我的資料庫與個人資料**（持股、股數、成本、分頁與偏好設定都要保留），只更新程式碼與必要的 migration。
 
