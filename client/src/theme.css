@@ -124,6 +124,63 @@ html[data-hatch-view="widget"][data-hatch-color-scheme="dark"] {
   }
 }
 
+/* 3D 全景底部資訊卡：選取/切換股票時滑入淡入（key 換檔重播）。 */
+@keyframes terrain-card-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.terrain-card-in {
+  animation: terrain-card-in 0.25s ease-out;
+}
+
+/* 資訊卡左右滑動/箭頭切換：新卡從切換方向的另一側滑入
+   （左滑下一檔從右側進、右滑上一檔從左側進），位移與時間
+   比照詳情頁名稱列滑動的進場。 */
+@keyframes terrain-card-in-from-right {
+  from {
+    opacity: 0.25;
+    transform: translateX(72px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes terrain-card-in-from-left {
+  from {
+    opacity: 0.25;
+    transform: translateX(-72px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+.terrain-card-in-from-right {
+  animation: terrain-card-in-from-right 0.21s ease-out;
+}
+
+.terrain-card-in-from-left {
+  animation: terrain-card-in-from-left 0.21s ease-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .terrain-card-in,
+  .terrain-card-in-from-right,
+  .terrain-card-in-from-left {
+    animation: none;
+  }
+}
+
 /* 下拉刷新由 PullToRefresh 處理，擋下瀏覽器原生 overscroll/下拉重載。 */
 html, body {
   overscroll-behavior-y: contain;

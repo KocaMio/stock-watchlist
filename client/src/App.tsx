@@ -256,7 +256,7 @@ function Overview({
   const visibleTabs = tabs.filter((t) => !t.hidden);
   // 快訊列關閉後本次開啟期間不再顯示，重開 app 恢復（不持久化）。
   const [tickerDismissed, setTickerDismissed] = useState(false);
-  // 庫存清單的檢視模式：2D 清單或 3D 持股全景（海空剖面：漲船/直升機/戰鬥機/火箭、跌潛水艇），記住上次選擇。
+  // 庫存清單的檢視模式：2D 清單或 3D 持股全景（海空剖面：漲船/直升機/戰鬥機/火箭、跌海龜/潛水艇/沉船），記住上次選擇。
   // 3D 只在庫存清單出現、不顯示任何金額；其他分頁維持清單。
   const [holdingsView, setHoldingsView] = useState<"list" | "terrain">(() => {
     try {
@@ -822,6 +822,7 @@ function Overview({
           >
           <Terrain3D
             stocks={displayedStocks}
+            showPnl={showPnl}
             onSelect={(itemId) =>
               onSelectItem(
                 itemId,

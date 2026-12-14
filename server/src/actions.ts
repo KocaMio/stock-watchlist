@@ -5,7 +5,7 @@
 // 公開報價 API、歷史日 K 用期交所官方每日行情下載，見台指期段落）、
 // 產業分類用證交所
 // 33 類（上市 t187ap03_L＋上櫃 mopsfin_t187ap03_O，24 小時快取，
-// 供 3D 全景主題配件）、清單小線圖是當日分時
+// 供選股資訊列與詳情頁產業名稱文字）、清單小線圖是當日分時
 // （MIS 快照盤中每 10 秒累積一點＋定時累積排程保底，Yahoo 分時補齊已走過的
 // 段落；開盤日未開盤時為空、不顯示上次收盤日的線）、三大法人籌碼
 // （TWSE T86，僅上市股票）、新聞 RSS（中央社／科技新報／CNBC／
@@ -23,6 +23,14 @@ type Ctx,
 } from "@hatch/space-sdk";
 import { asc, eq, inArray } from "drizzle-orm";
 import * as schema from "./schema";
+// 公開版快訊模組（stub，見 jin10.ts 檔頭說明）。
+import {
+  fetchJin10Items,
+  jin10RetryAfter,
+  mergeJin10Items,
+  JIN10_CACHE_TTL_MS,
+  type Jin10Cache,
+} from "./jin10";
 
 function getDb(ctx: Ctx) {
   return ctx.db<typeof schema>();
@@ -1905,7 +1913,7 @@ function normalizeSymbolInput(raw: string): string {
 /**
  * 台指期近月的加入代號：WTX& 是期貨商看盤軟體的連續合約代號、
  * TX 是期交所契約代碼、TXF/TXF1! 是 TradingView 代號，也認中文
- * 「台指期」。TX/TXF 與美股同名代號衝突時以台指期優先（Mio 的
+ * 「台指期」。TX/TXF 與美股同名代號衝突時以台指期優先（使用者的
  * 使用情境就是台指期）；其他期貨（小台 MTX、微台 TMF 等）尚未支援。
  */
 const TX_ALIASES = new Set([
@@ -2186,7 +2194,8 @@ function refreshChips(ctx: Ctx, items: ItemRow[], onlyItems = false) {
 // 對照表快取在 industry_cache 單列，24 小時才重抓（分類很少變動）；
 // 單一來源失敗保留該來源舊對照，全部失敗保留舊快取、不擋報價。
 // ETF/指數/美股不在公司基本資料裡，讀取時歸「ETF／其他」。
-// 用途：3D 全景載具的主題配件與選股資訊列、大 widget 徽章。
+// 用途：選股資訊列、詳情頁與 widget title 的產業名稱文字（2026-12-14
+// 晚 代表物件不像，3D 載具配件與大 widget 徽章已拿掉）。
 // ---------------------------------------------------------------------------
 
 /** 證交所產業別代碼 → 類別名稱（33 類＋上櫃獨有的文化創意/農業科技/電子商務＋存託憑證）。 */
@@ -2354,7 +2363,7 @@ function industryFor(
   instrumentType: string,
   map: IndustryCachePayload,
 ): IndustryOut {
-  // 台指期沒有產業分類，不掛 ETF／其他徽章。
+  // 台指期沒有產業分類，不標 ETF／其他。
   if (isTxSymbol(item.symbol) || instrumentType === "FUTURE") {
     return { code: null, name: null };
   }
@@ -2404,6 +2413,10 @@ const quoteSchema = z.object({
   trialPrice: z.number().nullable(),
   // 台指期近月合約月份 yyyyMM（顯示「TX 202612」）；其他商品 null。
   contractMonth: z.string().nullable(),
+  // 今日高/低（3D 全景選股資訊卡的區間位置用；收盤後是最近
+  // 交易日的高低，與 price 同一盤）。
+  dayHigh: z.number().nullable(),
+  dayLow: z.number().nullable(),
   // 近 30 個交易日收盤（排序「近30天漲跌%」用；清單小線圖已改分時）。
   spark: z.array(z.number()),
   // 當日分時線（以各市場自己的時區/時段判定）：state=today 盤中
@@ -2426,7 +2439,7 @@ const quoteSchema = z.object({
 });
 
 // 清單/詳情表頭用的精簡報價：不帶 K 線 bars（每檔 60 餘根是清單
-// 回應的大宗，多檔時約百餘 KB；K 線與近 20 日改由 getStockBars 在
+// 回應的大宗，多檔約 130KB；K 線與近 20 日改由 getStockBars 在
 // 切到該分頁時才撈）。spark（近30天收盤）保留給排序。
 const listQuoteSchema = quoteSchema.omit({ bars: true });
 
@@ -2451,7 +2464,7 @@ const itemRowSchema = z.object({
   costPrice: z.number().nullable(),
   currency: z.string(),
   instrumentType: z.string(),
-  // 證交所 33 類產業分類（3D 主題配件/資訊列用）；ETF/指數/美股
+  // 證交所 33 類產業分類（選股資訊列/詳情頁名稱文字用）；ETF/指數/美股
   // code="ETF"、name="ETF／其他"，查無分類兩者皆 null。
   industry: z.object({
     code: z.string().nullable(),
@@ -2669,6 +2682,8 @@ function toQuoteOut(
     source: payload.source ?? null,
     trialPrice: payload.trialPrice ?? null,
     contractMonth: payload.contractMonth ?? null,
+    dayHigh: payload.dayHigh ?? null,
+    dayLow: payload.dayLow ?? null,
     spark: payload.bars
       .slice(-30)
       .map((b) => b.close)
@@ -2916,7 +2931,7 @@ const widgetRowSchema = z.object({
   code: z.string(),
   name: z.string(),
   changePct: z.number().nullable(),
-  // 證交所產業分類代碼/名稱（大 widget 主題徽章用），同清單列。
+  // 證交所產業分類代碼/名稱（大 widget title 產業名用），同清單列。
   industry: z.object({
     code: z.string().nullable(),
     name: z.string().nullable(),
@@ -3102,6 +3117,8 @@ interface NewsCachePayload {
   // 焦點快訊（CMoney 研究員）快取，與 RSS 共用 news_cache 單列；
   // 兩邊刷新時互相保留對方欄位，不覆寫。
   focus?: FocusCache;
+  // 金十快訊快取（抓取邏輯在 jin10.ts），同樣互相保留不覆寫。
+  jin10?: Jin10Cache;
 }
 
 interface FocusItem {
@@ -3377,6 +3394,7 @@ async function buildFocusResponse(ctx: Ctx, force: boolean): Promise<FocusRespon
       items: cached?.payload.items ?? [],
       stats: cached?.payload.stats ?? [],
       focus,
+      jin10: cached?.payload.jin10,
     };
     // 保留 RSS 原更新時間；從未抓過 RSS 時用 epoch，讓 getNews 照常抓取。
     const rssFetchedAt = cached?.fetchedAt ?? new Date(0);
@@ -3395,6 +3413,97 @@ async function buildFocusResponse(ctx: Ctx, force: boolean): Promise<FocusRespon
       error: e instanceof Error ? e.message : "抓取失敗",
     };
     return toResponse(focus, true, readUrls);
+  }
+}
+
+const jin10ResponseSchema = z.object({
+  items: z.array(
+    z.object({
+      id: z.string(),
+      title: z.string(),
+      content: z.string(),
+      publishedAt: z.string(), // ISO instant
+      important: z.boolean(),
+      type: z.number(),
+      link: z.string().nullable(),
+    }),
+  ),
+  fetchedAt: z.string().nullable(),
+  fromCache: z.boolean(),
+  error: z.string().nullable(),
+});
+type Jin10ResponseOut = z.infer<typeof jin10ResponseSchema>;
+
+/**
+ * 取得金十快訊：快取 3 分鐘內直接回傳；過期（或 force 下拉刷新）才抓
+ * （抓取邏輯在 jin10.ts）。失敗指數退避（30 秒起、上限 5 分鐘）並
+ * 保留舊快取顯示先前內容；寫回時保留 RSS 與焦點快訊欄位不覆寫。
+ * 只在開啟金十分類/下拉時呼叫，不排程背景抓。
+ */
+async function buildJin10Response(ctx: Ctx, force: boolean): Promise<Jin10ResponseOut> {
+  const db = ctx.db<typeof schema>();
+  const cached = await loadNewsCache(db);
+  const old = cached?.payload.jin10;
+  const toResponse = (jin10: Jin10Cache, fromCache: boolean): Jin10ResponseOut => ({
+    items: jin10.items.map((item) => ({
+      id: item.id,
+      title: item.title,
+      content: item.content,
+      publishedAt: new Date(item.publishedAt).toISOString(),
+      important: item.important,
+      type: item.type,
+      link: item.link,
+    })),
+    fetchedAt: jin10.fetchedAt > 0 ? new Date(jin10.fetchedAt).toISOString() : null,
+    fromCache,
+    error: jin10.error,
+  });
+  const now = Date.now();
+  if (old && !force && now - old.fetchedAt < JIN10_CACHE_TTL_MS) {
+    return toResponse(old, true);
+  }
+  if (old && !force && now < old.retryAfter) {
+    return toResponse(old, true);
+  }
+  const persist = async (jin10: Jin10Cache) => {
+    const payload: NewsCachePayload = {
+      items: cached?.payload.items ?? [],
+      stats: cached?.payload.stats ?? [],
+      focus: cached?.payload.focus,
+      jin10,
+    };
+    const rssFetchedAt = cached?.fetchedAt ?? new Date(0);
+    await db
+      .insert(schema.newsCache)
+      .values({ id: 1, payload: JSON.stringify(payload), fetchedAt: rssFetchedAt })
+      .onConflictDoUpdate({
+        target: schema.newsCache.id,
+        set: { payload: JSON.stringify(payload), fetchedAt: rssFetchedAt },
+      });
+  };
+  try {
+    const fresh = await fetchJin10Items();
+    const jin10: Jin10Cache = {
+      items: mergeJin10Items(fresh, old?.items ?? []),
+      fetchedAt: Date.now(),
+      error: null,
+      failCount: 0,
+      retryAfter: 0,
+    };
+    await persist(jin10);
+    return toResponse(jin10, false);
+  } catch (e) {
+    const failCount = (old?.failCount ?? 0) + 1;
+    const jin10: Jin10Cache = {
+      items: old?.items ?? [],
+      fetchedAt: old?.fetchedAt ?? 0,
+      error: e instanceof Error ? e.message : "抓取失敗",
+      failCount,
+      retryAfter: jin10RetryAfter(failCount, Date.now()),
+    };
+    // 退避狀態也寫回快取，開啟分類不會反覆打來源。
+    await persist(jin10).catch(() => undefined);
+    return toResponse(jin10, true);
   }
 }
 
@@ -3501,6 +3610,7 @@ async function refreshNewsIfNeeded(
     items: dedupeNews(merged),
     stats,
     focus: cached?.payload.focus,
+    jin10: cached?.payload.jin10,
   };
   const fetchedAt = new Date();
   await db
@@ -3545,12 +3655,14 @@ type NewsResponseOut = z.infer<typeof newsResponseSchema>;
 
 /** 持股英文別名（英文來源標題用），依台股代號對照。 */
 const HOLDING_ALIASES: Record<string, string[]> = {
+  // 範例：依自己的持股增刪英文別名。
   "2317": ["foxconn", "hon hai"],
   "2330": ["tsmc", "taiwan semiconductor"],
 };
 
 /** 持股中文簡稱（新聞常寫簡稱而非全名），依台股代號對照。 */
 const HOLDING_NAME_VARIANTS: Record<string, string[]> = {
+  // 範例：依自己的持股增刪中文簡稱。
   "0050": ["台灣50"],
 };
 
@@ -3580,13 +3692,14 @@ async function relatedMatcher(db: Db): Promise<(item: NewsItem) => { related: bo
 }
 
 // 新聞分類 chips 的順序與顯示/隱藏（長按 chip 編輯）：預設全部顯示、
-// 順序 焦點快訊/全部/與我相關/台股/國際/半導體；DB 只存使用者改過的
-// 設定，沒有列的分類用預設值補齊，至少保留一個可見分類。焦點快訊是
-// 後加的分類：使用者既有設定（舊五分類 sortOrder 0–4）不動，沒有列時
-// 以 sortOrder -1 排第一，之後編輯儲存會寫入完整六分類順序。
-const NEWS_FILTER_KEYS = ["focus", "all", "related", "tw", "intl", "semi"] as const;
+// 順序 焦點快訊/金十快訊/全部/與我相關/台股/國際/半導體；DB 只存
+// 使用者改過的設定，沒有列的分類用預設值補齊，至少保留一個可見
+// 分類。焦點快訊與金十快訊是後加的分類：使用者既有設定不動，沒有
+// 列時焦點以 sortOrder -1 排第一、金十 -0.5 排第二，之後編輯儲存
+// 會寫入完整七分類順序。
+const NEWS_FILTER_KEYS = ["focus", "jin10", "all", "related", "tw", "intl", "semi"] as const;
 type NewsFilterKey = (typeof NEWS_FILTER_KEYS)[number];
-const newsFilterKeySchema = z.enum(["focus", "all", "related", "tw", "intl", "semi"]);
+const newsFilterKeySchema = z.enum(["focus", "jin10", "all", "related", "tw", "intl", "semi"]);
 const newsFilterPrefSchema = z.object({ key: newsFilterKeySchema, hidden: z.boolean() });
 
 async function loadNewsFilterPrefs(
@@ -3599,7 +3712,7 @@ async function loadNewsFilterPrefs(
     return {
       key,
       hidden: row ? row.hidden !== 0 : false,
-      sortOrder: row ? row.sortOrder : key === "focus" ? -1 : i,
+      sortOrder: row ? row.sortOrder : key === "focus" ? -1 : key === "jin10" ? -0.5 : i,
       defaultIndex: i,
     };
   }).sort((a, b) => a.sortOrder - b.sortOrder || a.defaultIndex - b.defaultIndex);
@@ -4325,6 +4438,16 @@ export const Actions = {
     },
   }),
 
+  getJin10News: defineAction({
+    description:
+      "取得金十快訊（金十數據即時快訊，繁體）：快取 3 分鐘，開啟分類時過期才抓，force=true 下拉刷新重抓；合併累積最近 80 則，重要快訊標記 important，抓取失敗退避並回傳舊快取與錯誤。",
+    request: z.object({ force: z.boolean().default(false) }),
+    response: jin10ResponseSchema,
+    async handler(ctx, args): Promise<Jin10ResponseOut> {
+      return buildJin10Response(ctx, args.force);
+    },
+  }),
+
   markNewsRead: defineAction({
     description: "把一則新聞標記為已讀（以原文 URL 為 key，持久化）。",
     request: z.object({ url: z.string().trim().min(1).max(2000) }),
@@ -4344,7 +4467,7 @@ export const Actions = {
 
   getNewsFilterPrefs: defineAction({
     description:
-      "取得新聞分類 chips（焦點快訊/全部/與我相關/台股/國際/半導體）的順序與顯示/隱藏設定，依顯示順序回傳。",
+      "取得新聞分類 chips（焦點快訊/金十快訊/全部/與我相關/台股/國際/半導體）的順序與顯示/隱藏設定，依顯示順序回傳。",
     request: z.object({}),
     response: z.object({ filters: z.array(newsFilterPrefSchema) }),
     async handler(ctx) {
@@ -4355,8 +4478,8 @@ export const Actions = {
 
   setNewsFilterPrefs: defineAction({
     description:
-      "儲存新聞分類 chips 的順序與顯示/隱藏設定（六個分類整份送入，陣列順序即 chips 順序；至少保留一個可見分類）。",
-    request: z.object({ filters: z.array(newsFilterPrefSchema).length(6) }),
+      "儲存新聞分類 chips 的順序與顯示/隱藏設定（七個分類整份送入，陣列順序即 chips 順序；至少保留一個可見分類）。",
+    request: z.object({ filters: z.array(newsFilterPrefSchema).length(7) }),
     response: okResponse,
     async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
       const keys = new Set(args.filters.map((f) => f.key));

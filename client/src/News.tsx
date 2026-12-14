@@ -13,6 +13,7 @@ import {
 fmtDateTime,
 fmtRelativeTime,
 type FocusNewsItem,
+type Jin10NewsItem,
 type NewsCategory,
 type NewsFilterKey,
 type NewsFilterPref,
@@ -37,11 +38,12 @@ export function useNewsQuery() {
 }
 
 const FOCUS_QUERY_KEY = ["focus-news"] as const;
+const JIN10_QUERY_KEY = ["jin10-news"] as const;
 
 /**
  * 下拉刷新新聞：繞過快取重新抓 RSS（無刷新按鈕，見 PullToRefresh）。
- * 焦點快訊若已開啟過（query 有資料）一併重抓；沒開啟過不抓，
- * 焦點快訊只在開啟分類時抓取、無定時背景抓取。
+ * 焦點快訊/金十快訊若已開啟過（query 有資料）一併重抓；沒開啟過不抓，
+ * 兩者只在開啟分類時抓取、無定時背景抓取。
  */
 export function useNewsRefresh() {
   const queryClient = useQueryClient();
@@ -51,6 +53,10 @@ export function useNewsRefresh() {
       if (queryClient.getQueryData(FOCUS_QUERY_KEY) != null) {
         const focus = await api.getFocusNews({ force: true }).catch(() => null);
         if (focus) queryClient.setQueryData(FOCUS_QUERY_KEY, focus);
+      }
+      if (queryClient.getQueryData(JIN10_QUERY_KEY) != null) {
+        const jin10 = await api.getJin10News({ force: true }).catch(() => null);
+        if (jin10) queryClient.setQueryData(JIN10_QUERY_KEY, jin10);
       }
       return data;
     },
@@ -69,6 +75,7 @@ type NewsFilter = NewsFilterKey;
 
 const FILTER_LABEL: Record<NewsFilter, string> = {
   focus: "焦點快訊",
+  jin10: "金十快訊",
   all: "全部",
   related: "與我相關",
   tw: "台股",
@@ -78,13 +85,13 @@ const FILTER_LABEL: Record<NewsFilter, string> = {
 
 // 分類順序與顯示/隱藏由 server 設定決定（長按 chip 編輯）；載入前先用預設。
 const DEFAULT_FILTER_PREFS: NewsFilterPref[] = (
-  ["focus", "all", "related", "tw", "intl", "semi"] as NewsFilter[]
+  ["focus", "jin10", "all", "related", "tw", "intl", "semi"] as NewsFilter[]
 ).map((key) => ({ key, hidden: false }));
 
 function matchesFilter(item: NewsItem, filter: NewsFilter): boolean {
   if (filter === "all") return true;
   if (filter === "related") return item.related;
-  if (filter === "focus") return false; // 焦點快訊是獨立資料（CMoney 研究員）
+  if (filter === "focus" || filter === "jin10") return false; // 焦點/金十是獨立資料，不併入主時間軸
   return item.categories.includes(filter);
 }
 
@@ -254,10 +261,19 @@ export function NewsPage() {
     markRead.mutate(item.url);
   };
 
+  // 金十快訊：只在開啟該分類時抓取（server 快取 3 分鐘），無定時抓取。
+  const jin10Query = useQuery({
+    queryKey: JIN10_QUERY_KEY,
+    queryFn: () => api.getJin10News({ force: false }),
+    enabled: filter === "jin10",
+    staleTime: 3 * 60_000,
+  });
+
   const items = newsQuery.data?.items ?? [];
   const visible = items.filter((i) => matchesFilter(i, filter));
   const failedSources = (newsQuery.data?.stats ?? []).filter((s) => !s.ok);
   const isFocus = filter === "focus";
+  const isJin10 = filter === "jin10";
 
   return (
     <section aria-label="新聞列表">
@@ -270,11 +286,13 @@ export function NewsPage() {
           {visibleFilters.map((f) => {
             const active = filter === f.key;
             const label = FILTER_LABEL[f.key];
-            // 焦點快訊未開啟過還沒抓資料，不顯示則數（不為了計數先抓）。
+            // 焦點/金十未開啟過還沒抓資料，不顯示則數（不為了計數先抓）。
             const count =
               f.key === "focus"
                 ? (focusQuery.data?.items.length ?? null)
-                : items.filter((i) => matchesFilter(i, f.key)).length;
+                : f.key === "jin10"
+                  ? (jin10Query.data?.items.length ?? null)
+                  : items.filter((i) => matchesFilter(i, f.key)).length;
             return (
               <button
                 key={f.key}
@@ -315,18 +333,38 @@ export function NewsPage() {
           ? focusQuery.data?.fetchedAt
             ? `最後更新 ${fmtDateTime(focusQuery.data.fetchedAt)} · CMoney 研究員`
             : "焦點快訊載入中…"
-          : newsQuery.data?.fetchedAt
-            ? `最後更新 ${fmtDateTime(newsQuery.data.fetchedAt)} · 中央社／科技新報／CNBC／MarketWatch`
-            : "新聞載入中…"}
+          : isJin10
+            ? jin10Query.data?.fetchedAt
+              ? `最後更新 ${fmtDateTime(jin10Query.data.fetchedAt)} · 金十數據`
+              : "金十快訊載入中…"
+            : newsQuery.data?.fetchedAt
+              ? `最後更新 ${fmtDateTime(newsQuery.data.fetchedAt)} · 中央社／科技新報／CNBC／MarketWatch`
+              : "新聞載入中…"}
         {!isFocus &&
+          !isJin10 &&
           failedSources.length > 0 &&
           ` · ${failedSources.map((s) => `${s.source}${s.channel}`).join("、")} 暫時抓不到，顯示先前內容`}
         {isFocus &&
           focusQuery.data?.error &&
           " · 暫時抓不到最新文章，顯示先前內容"}
+        {isJin10 &&
+          jin10Query.data?.error &&
+          (jin10Query.data.items.length > 0
+            ? " · 暫時抓不到最新快訊，顯示先前內容"
+            : " · 來源暫時無法存取")}
       </p>
 
-      {isFocus ? (
+      {isJin10 ? (
+        <Jin10NewsView
+          items={jin10Query.data?.items ?? []}
+          pending={jin10Query.isPending}
+          failed={
+            jin10Query.error != null ||
+            (jin10Query.data != null && jin10Query.data.items.length === 0)
+          }
+          now={now}
+        />
+      ) : isFocus ? (
         <FocusNewsView
           items={focusQuery.data?.items ?? []}
           pending={focusQuery.isPending}
@@ -564,6 +602,130 @@ function FocusNewsView({
                 </a>
               </li>
             ))}
+          </ol>
+        </section>
+      ))}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// 金十快訊（金十數據）：獨立呈現不併入主時間軸，比照焦點快訊的
+// 日期分組時間軸（左側線與圓點、HH:MM、卡片內容＋右下來源）。
+// important 快訊紅點＋紅字標示；有原文連結才可點開。
+// ---------------------------------------------------------------------------
+
+function Jin10NewsView({
+  items,
+  pending,
+  failed,
+  now,
+}: {
+  items: Jin10NewsItem[];
+  pending: boolean;
+  failed: boolean;
+  now: number;
+}) {
+  const groups = useMemo(() => {
+    const todayKey = taipeiParts(new Date(now).toISOString()).dayKey;
+    const yesterdayKey = taipeiParts(new Date(now - 86_400_000).toISOString()).dayKey;
+    const out: { label: string; items: Jin10NewsItem[] }[] = [];
+    for (const item of items) {
+      const { dayKey } = taipeiParts(item.publishedAt);
+      const label =
+        dayKey === todayKey
+          ? "今天"
+          : dayKey === yesterdayKey
+            ? "昨天"
+            : dayKey.slice(0, 4) === todayKey.slice(0, 4)
+              ? `${dayKey.slice(5, 7)}/${dayKey.slice(8, 10)}`
+              : dayKey.replaceAll("-", "/");
+      const last = out[out.length - 1];
+      if (last && last.label === label) last.items.push(item);
+      else out.push({ label, items: [item] });
+    }
+    return out;
+  }, [items, now]);
+
+  if (pending) return <p className="py-10 text-center text-[var(--dim)]">載入金十快訊中…</p>;
+  if (items.length === 0) {
+    return (
+      <p role={failed ? "alert" : undefined} className="py-10 text-center text-[var(--dim)]">
+        金十快訊暫時抓不到（來源可能限制存取），請下拉刷新重試。
+      </p>
+    );
+  }
+
+  return (
+    <div>
+      {groups.map((group) => (
+        <section key={group.label} aria-label={`${group.label}的金十快訊`} className="mt-5">
+          <h3 className="pl-6 text-base font-bold text-[var(--warn)]">{group.label}</h3>
+          <ol className="relative ml-2 mt-2 space-y-4 border-l-2 border-[var(--warn)]/60 pl-5">
+            {group.items.map((item) => {
+              const time = taipeiParts(item.publishedAt).time;
+              const body = (
+                <>
+                  {item.title && (
+                    <div
+                      className={`font-semibold leading-relaxed ${
+                        item.important ? "text-[var(--up)]" : ""
+                      }`}
+                    >
+                      {item.title}
+                    </div>
+                  )}
+                  {item.content && (
+                    <div
+                      className={`leading-relaxed ${item.title ? "mt-1 " : ""}${
+                        item.important ? "font-medium text-[var(--up)]" : ""
+                      }`}
+                    >
+                      {item.content}
+                    </div>
+                  )}
+                  <div className="mt-2 text-right text-xs text-[var(--dim)]">金十數據</div>
+                </>
+              );
+              return (
+                <li key={item.id} className="relative">
+                  <span
+                    aria-hidden="true"
+                    className={`absolute -left-[27px] top-1 h-3 w-3 rounded-full ${
+                      item.important ? "bg-[var(--up)]" : "bg-[var(--warn)]"
+                    }`}
+                  />
+                  <div className="flex items-center gap-2">
+                    <span className="font-mono text-sm font-semibold text-[var(--warn)]">
+                      {time}
+                    </span>
+                    <span className="text-xs text-[var(--dim)]">
+                      {fmtRelativeTime(item.publishedAt, now)}
+                    </span>
+                    {item.important && (
+                      <span className="rounded-full bg-[var(--up)] px-1.5 py-0.5 text-[11px] font-bold leading-tight text-white">
+                        重要
+                      </span>
+                    )}
+                  </div>
+                  {item.link ? (
+                    <a
+                      href={item.link}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      aria-label={`${item.title || item.content}（金十數據，${time}），開啟原文`}
+                      className="mt-1 block rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-3"
+                    >
+                      {body}
+                    </a>
+                  ) : (
+                    <div className="mt-1 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-3">
+                      {body}
+                    </div>
+                  )}
+                </li>
+              );
+            })}
           </ol>
         </section>
       ))}

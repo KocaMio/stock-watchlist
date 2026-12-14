@@ -15,6 +15,8 @@ export type NewsFilterKey = ApiResponse<typeof api, "getNewsFilterPrefs">["filte
 export type NewsFilterPref = ApiResponse<typeof api, "getNewsFilterPrefs">["filters"][number];
 /** 焦點快訊一則（CMoney 研究員文章）。 */
 export type FocusNewsItem = ApiResponse<typeof api, "getFocusNews">["items"][number];
+/** 金十快訊一則（金十數據，繁體）。 */
+export type Jin10NewsItem = ApiResponse<typeof api, "getJin10News">["items"][number];
 
 const intFmt = new Intl.NumberFormat("zh-TW", { maximumFractionDigits: 0 });
 

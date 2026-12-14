@@ -1,10 +1,49 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
+} from "react";
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+import { MeshoptDecoder } from "three/addons/libs/meshopt_decoder.module.js";
+import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
+import { clone as skeletonClone } from "three/addons/utils/SkeletonUtils.js";
+import shipSailboatUrl from "./assets/models/ship-sailboat.glb";
+import shipFishingUrl from "./assets/models/ship-fishing.glb";
+import shipContainerUrl from "./assets/models/ship-container.glb";
+import helicopterUrl from "./assets/models/helicopter.glb";
+import jetFighterUrl from "./assets/models/jet-fighter.glb";
+import rocketUrl from "./assets/models/rocket.glb";
+import submarineUrl from "./assets/models/submarine.glb";
+import ghostShipUrl from "./assets/models/ghost-ship.glb";
+import seaTurtleUrl from "./assets/models/sea-turtle.glb";
+import reefFishUrl from "./assets/models/reef-fish.glb";
+import fishSchoolUrl from "./assets/models/fish-school.glb";
+import jellyfishUrl from "./assets/models/jellyfish.glb";
+import seahorseUrl from "./assets/models/seahorse.glb";
+import whaleUrl from "./assets/models/whale.glb";
+import herringGullUrl from "./assets/models/herring-gull.glb";
+import lighthouseUrl from "./assets/models/lighthouse.glb";
+import channelBuoyUrl from "./assets/models/channel-buoy.glb";
+import ringedPlanetUrl from "./assets/models/ringed-planet.glb";
+import satelliteUrl from "./assets/models/satellite.glb";
+import { IntradaySparkline } from "./charts";
 import {
+computePnl,
+fmtInt,
 fmtPct,
+fmtPrice,
+fmtQuoteChange,
+fmtQuotePrice,
+fmtSignedInt,
 seaAirColorAt,
 trendClass,
+unitLabel,
 verticalRangeFor,
 type StockRow,
 type VerticalRange,
@@ -16,30 +55,60 @@ type VerticalRange,
 // 以上只留一小條天空、全漲時水下只留一小條，海平面位置隨範圍浮動，
 // 天空/海水漸層、魚種分層、星空雲鳥都跟著動態範圍對應（載具分級
 // 仍以實際漲跌%判斷，範圍太小時有最小跨距避免過度放大）。
-// 下跌的股票是潛水艇，跌越多潛越深；
+// 下跌依跌幅分三級水下物件（2026-12-14 選定方案 B，小跌
+// 同日晚間改海龜）：小跌 0~2% 海龜（淺水慢慢游、鰭狀肢划水）、
+// 中跌 2~5% 潛水艇、
+// 大跌 5% 以上沉船（歪斜船身、破帆斷桅、緩慢搖晃，沒有海底、
+// 停在對應深度不真的沉底），跌越多潛越深；跨門檻即時平滑換型。
 // 海水半透明、顏色隨深度漸深（淺層透亮藍到深海近黑藍），透視
-// 直接比較每艘潛水艇的深度。不同深度有不同魚：淺層小熱帶魚群、
-// 中層魚、深海發光的燈籠魚（都小小隻點綴），會游動；沒有海底，
+// 直接比較每檔的深度。不同深度有不同生物點綴（都小小隻、會動）：
+// 淺層熱帶礁魚（換色）＋海馬、中層銀色魚群繞圈、深層發光水母
+// 脈動漂移，遠景還有一隻鯨魚在水體後方緩緩游過；沒有海底，
 // 海水往下漸暗到底。場景拉寬、間距加大，多檔不擠。
 // 上漲依漲幅分級載具：不到 1%（含平盤）是海面上的船（輕微浮動、
 // 海面有波浪）、1~3% 直升機（旋翼轉動）、3~6% 戰鬥機、6% 以上
-// 火箭（尾焰）。天空隨高度變化：低空藍天白雲＋少量小鳥、中高空
-// 漸深、火箭高度接近太空（深藍黑＋星星），高空沒有鳥。
-// 載具/潛水艇大小依市值權重（權重最大者靠中央），標籤只有名稱
-// 與今日漲跌%，不顯示任何金額（市值/損益/價格），隱私比照 widget。
-// 每艘載具側上方掛產業主題配件（證交所 33 類：半導體晶片、航運
-// 錨、金融金幣、光電燈泡…，ETF 是成分股籃子），緩慢旋轉；選股
-// 資訊列顯示產業類別名稱，幫助把畫面與股票身分連結。
+// 火箭（尾焰）。天空隨高度變化：低空藍天白雲＋海鷗拍翼/滑翔、
+// 中高空漸深、火箭高度接近太空（深藍黑＋星星＋環行星＋衛星），
+// 高空沒有鳥。海面兩角有航道浮標隨浪起伏，遠景左後方有紅白
+// 燈塔（天空夠高才出現，不搶載具焦點）。
+// 載具/水下物件大小依市值權重（權重越大越靠中央），標籤只有名稱
+// 與今日漲跌%，不顯示任何金額，隱私比照 widget。點選後的底部
+// 資訊卡可顯示公開行情（價格/漲跌金額/分時/高低點），但持股
+// 市值/損益金額只在「顯示損益」開啟時才出現，關閉時完全不顯示。
+// 載具保持乾淨、不掛產業配件（2026-12-14 代表物件不像，
+// 先拿掉）；同級載具靠配色/型態的個體變化區分，選股資訊列仍
+// 顯示產業類別名稱文字。
+// 船/直升機/戰鬥機/火箭/海龜/潛水艇/沉船與場景裝飾（礁魚、魚群、
+// 水母、海馬、鯨魚、海鷗、燈塔、浮標、環行星、衛星）都用
+// vinish.dev 的半寫實現成 3D 模型（CC BY 4.0，來源與授權見
+// assets/models/LICENSES.md，全景角落有署名小字；2026-12-14
+// 覺得先前 CC0 low-poly 跟程序化差不多，換寫實風試試，裝飾同日
+// 晚間跟著換）。模型經 gltf-transform 最佳化（meshopt 壓縮、貼圖
+// 縮小、裝飾減面、只留需要的動畫片段），非同步載入、載入前與
+// 載入失敗時用程序化版本墊著不白屏（海龜墊程序化海龜、魚/鳥/
+// 燈塔等墊程序化裝飾）。裝飾不投射陰影、共用幾何與材質，
+// 數量小而多但效能可控；雲朵維持 sprite（同系列只有圖示/講台
+// 造型的雲，不適合場景）。
 //
 // 報價定時更新時載具平滑升降到新高度/深度，跨分級門檻時新舊
 // 載具縮放變換（不閃爍），動態範圍也平滑過渡，標籤數字同步更新；
 // 名稱/漲跌%標籤與旁邊刻度百分比都是 billboard 等比縮放，旋轉、
 // 縮放、拉近時長寬比不失真。
-// 選取：點載具/潛水艇（加大判定球）或標籤選取（放大＋光圈＋
-// 資訊列），鏡頭平滑拉近聚焦該檔（保持方向、仍可拖曳旋轉），
-// 再點一次或點資訊列的股票名稱進詳情頁；畫面右上「全景」按鈕取消選擇並平滑拉回
-// 全景視角，資訊列回到未選取狀態。下方名稱列橫向捲動選股、
-// 上一檔/下一檔同步聚焦。整個 3D view 禁止瀏覽器選取（user-select/
+// 選取：點載具/水下物件（加大判定球）或標籤選取（放大＋光圈＋
+// 底部資訊卡），鏡頭平滑拉近聚焦該檔（保持方向、仍可拖曳旋轉），
+// 場景高度同時收一點讓資訊卡不擋載具；資訊卡顯示即時價格、
+// 今日漲跌金額與%、當日分時小圖（昨收虛線基準）、今日高低點、
+// 對今日組合的百分比影響、近 30 天漲跌%
+// （損益金額僅「顯示損益」開啟時），
+// 報價更新時同步刷新。再點一次或點資訊卡的股票名稱進詳情頁；
+// 畫面右上「全景」按鈕取消選擇並平滑拉回全景視角。選取任何一檔
+// （點載具、名稱列、上一檔/下一檔）時頁面自動平滑捲到名稱 chips
+// 列貼齊 Muse 底欄上方，讓資訊卡完整露出、不被底欄遮住，下方
+// 不留大片空白；取消選擇時捲回頂部。下方名稱列橫向捲動選股、
+// 上一檔/下一檔同步聚焦；底部資訊卡也可左右滑動切換（左滑下一
+// 檔、右滑上一檔，門檻與方向鎖定比照詳情頁名稱列，垂直捲動與
+// 卡內點名稱/箭頭不受影響），切換時卡片依滑動方向滑出滑入、
+// 鏡頭跟隨載具、名稱列同步。整個 3D view 禁止瀏覽器選取（user-select/
 // touch-callout none、canvas touch-action none），拖曳/長按不反白、
 // 不跳選取選單；其他頁面選取不受影響。拖曳旋轉、雙指（或滾輪）
 // 縮放，初始鏡頭同時看到海面上下。元件只在 3D 模式掛載，離開時
@@ -52,23 +121,37 @@ interface PlotData {
   name: string;
   code: string;
   changePct: number | null;
-  /** 證交所產業別代碼（"24" 半導體等；"ETF" 為 ETF／其他，null 查無）。 */
-  industryCode: string | null;
   /** 產業類別名稱，選股資訊列顯示。 */
   industryName: string | null;
   /** 市值（股數×現價），只用來排位置與載具大小，永遠不顯示。 */
   weight: number;
 }
 
-type VehicleKind = "ship" | "heli" | "jet" | "rocket" | "sub";
+type VehicleKind = "ship" | "heli" | "jet" | "rocket" | "turtle" | "sub" | "wreck";
 
 interface VehicleRig {
   group: THREE.Group;
-  rotor: THREE.Group | null;
-  propeller: THREE.Group | null;
+  rotor: THREE.Object3D | null;
+  /** 直升機尾旋翼（模型節點，tick 繞 x 軸轉）。 */
+  tailRotor?: THREE.Object3D | null;
+  propeller: THREE.Object3D | null;
+  /** 螺旋槳旋轉軸：程序化潛水艇朝 +X 用 x，模型潛水艇朝 +Z 用 z。 */
+  propellerAxis?: "x" | "z";
   flame: THREE.Mesh | null;
-  /** 產業主題配件（證交所 33 類），掛在載具側上方緩慢旋轉。 */
-  accessory?: THREE.Group;
+  /** 海龜的鰭狀肢（tick 上下划水；axis/sign 依模型或程序化座標系，hind 是後鰭）。 */
+  flippers?: {
+    node: THREE.Object3D;
+    axis: "x" | "z";
+    sign: 1 | -1;
+    hind: boolean;
+  }[];
+  /** 海龜的頭（tick 輕微點頭；headAxis 依座標系）。 */
+  head?: THREE.Object3D | null;
+  headAxis?: "x" | "z";
+  /** 沉船的固定歪斜角（船頭下沉），tick 在此基礎上緩慢搖晃。 */
+  baseTilt?: number;
+  /** 沉船的固定側傾角。 */
+  baseRoll?: number;
 }
 
 interface PlotNode {
@@ -104,28 +187,64 @@ interface PlotNode {
   bubbleX: number;
 }
 
+/** 水下裝飾生物種類（模型見 DECOR_MODEL_FOR，載入前墊程序化魚）。 */
+type FishKind = "reef" | "school" | "jelly" | "seahorse" | "whale";
+
 interface Fish {
   group: THREE.Group;
-  tail: THREE.Group;
+  /** 程序化魚的尾鰭樞紐或模型魚的 Tail 節點（tick 擺尾）。 */
+  tail: THREE.Object3D | null;
+  /** 模型礁魚的左右鰭節點（tick 輕擺）。 */
+  fins: THREE.Object3D[];
+  /** 模型外層 wrapper（礁魚身體左右擺動用，基準 rotation.y=π/2）。 */
+  modelWrapper: THREE.Group | null;
   dir: number;
   speed: number;
-  /** 魚種分層：淺層熱帶魚／中層魚／深海燈籠魚，依實際深度決定是否出現。 */
+  kind: FishKind;
+  /** 魚種分層：淺層礁魚/海馬、中層魚群/鯨魚、深層水母，依實際深度出現。 */
   layer: "shallow" | "mid" | "deep";
   /** 在目前水深中的相對位置（0=海面、1=畫面底部），跟著動態範圍縮放。 */
   depthFrac: number;
   baseY: number;
   phase: number;
+  /** 模型目標尺寸（礁魚/魚群/鯨魚是長度，水母/海馬是高度）。 */
+  size: number;
+  /** 個體換色（礁魚體色、水母發光色、海馬色相）。 */
+  tint: string;
+  /** 載入前/失敗時的程序化墊底，模型裝上後移除。 */
+  fallback: THREE.Group | null;
+  /** 模型自帶動畫（魚群繞圈、水母脈動、鯨魚/海馬 Swim）。 */
+  mixer: THREE.AnimationMixer | null;
+  modelInstalled: boolean;
 }
 
 interface Bird {
   group: THREE.Group;
-  wingL: THREE.Group;
-  wingR: THREE.Group;
+  /** 程序化小鳥的翅膀樞紐（模型海鷗改用 Fly/Glide 動畫，null）。 */
+  wingL: THREE.Group | null;
+  wingR: THREE.Group | null;
   speed: number;
   /** 在目前天空高度中的相對位置（0=海面、1=畫面頂部）。 */
   heightFrac: number;
   baseY: number;
   phase: number;
+  /** true 用 Glide 滑翔片段、false 用 Fly 拍翼片段。 */
+  glide: boolean;
+  fallback: THREE.Group | null;
+  mixer: THREE.AnimationMixer | null;
+  modelInstalled: boolean;
+}
+
+/** 海面/高空場景道具：燈塔、浮標、環行星、衛星。 */
+interface DecorProp {
+  group: THREE.Group;
+  kind: "lighthouse" | "buoy" | "planet" | "satellite";
+  phase: number;
+  /** 在目前天空高度中的相對位置（行星/衛星用，0=海面、1=頂部）。 */
+  heightFrac: number;
+  fallback: THREE.Group | null;
+  mixer: THREE.AnimationMixer | null;
+  modelInstalled: boolean;
 }
 
 interface Cloud {
@@ -148,10 +267,6 @@ interface Assets {
   sphere: THREE.SphereGeometry;
   cone: THREE.ConeGeometry;
   torus: THREE.TorusGeometry;
-  /** 閃電形狀（電器電纜配件），原點置中、高約 1.1。 */
-  bolt: THREE.ShapeGeometry;
-  /** 星形（其他業配件），原點置中、半徑約 0.55。 */
-  star: THREE.ShapeGeometry;
   subMats: THREE.MeshStandardMaterial[];
   subAccent: THREE.MeshStandardMaterial;
   glass: THREE.MeshStandardMaterial;
@@ -169,7 +284,63 @@ interface Assets {
   /** 同級載具變化用的材質快取（依顏色/參數共用，不重複建立）。 */
   matCache: Map<string, THREE.MeshStandardMaterial>;
   basicCache: Map<string, THREE.MeshBasicMaterial>;
+  /** 現成模型換色後的材質快取（模型＋原材質＋色票共用）。 */
+  modelMatCache: Map<string, THREE.Material>;
 }
+
+/** 現成寫實風模型代號（檔案在 assets/models/，授權見 LICENSES.md）。 */
+type ModelKey =
+  | "shipSailboat"
+  | "shipFishing"
+  | "shipContainer"
+  | "heli"
+  | "jet"
+  | "rocket"
+  | "turtle"
+  | "sub"
+  | "wreck"
+  // 場景裝飾（2026-12-14 晚間跟著載具換同系列模型）。
+  | "reefFish"
+  | "fishSchool"
+  | "jellyfish"
+  | "seahorse"
+  | "whale"
+  | "gull"
+  | "lighthouse"
+  | "buoy"
+  | "planet"
+  | "satellite";
+
+const MODEL_URLS: Record<ModelKey, string> = {
+  shipSailboat: shipSailboatUrl,
+  shipFishing: shipFishingUrl,
+  shipContainer: shipContainerUrl,
+  heli: helicopterUrl,
+  jet: jetFighterUrl,
+  rocket: rocketUrl,
+  turtle: seaTurtleUrl,
+  sub: submarineUrl,
+  wreck: ghostShipUrl,
+  reefFish: reefFishUrl,
+  fishSchool: fishSchoolUrl,
+  jellyfish: jellyfishUrl,
+  seahorse: seahorseUrl,
+  whale: whaleUrl,
+  gull: herringGullUrl,
+  lighthouse: lighthouseUrl,
+  buoy: channelBuoyUrl,
+  planet: ringedPlanetUrl,
+  satellite: satelliteUrl,
+};
+
+/** 水下裝飾生物 → 模型代號。 */
+const FISH_MODEL: Record<FishKind, ModelKey> = {
+  reef: "reefFish",
+  school: "fishSchool",
+  jelly: "jellyfish",
+  seahorse: "seahorse",
+  whale: "whale",
+};
 
 interface SceneState {
   renderer: THREE.WebGLRenderer;
@@ -187,6 +358,7 @@ interface SceneState {
   clouds: Cloud[];
   fish: Fish[];
   birds: Bird[];
+  props: DecorProp[];
   stars: THREE.Points<THREE.BufferGeometry, THREE.PointsMaterial>;
   starHeightFracs: Float32Array;
   /** 目前套用的動態垂直範圍（世界座標，過渡中為插值）。 */
@@ -194,6 +366,10 @@ interface SceneState {
   /** 動態範圍的目標值，新報價改變範圍時平滑過渡過去。 */
   rangeTarget: SceneRange;
   plots: Map<number, PlotNode>;
+  /** 已載入的現成模型模板（非同步載入，沒到的載具/裝飾先用程序化墊著）。 */
+  models: Map<ModelKey, THREE.Group>;
+  /** 已載入模型的動畫片段（裝飾用：魚群/水母/鯨魚/海鷗等）。 */
+  modelAnims: Map<ModelKey, THREE.AnimationClip[]>;
   /** 鏡頭平滑移動目標（聚焦選股/拉回全景），null 表示自由操作。 */
   camAnim: { target: THREE.Vector3; pos: THREE.Vector3 } | null;
   /** 全景視角距離（依畫面比例在 framing 時決定）。 */
@@ -226,7 +402,12 @@ function yForPct(pct: number, unit: number): number {
 
 function kindFor(changePct: number | null): VehicleKind {
   if (changePct == null || Math.abs(changePct) < 0.05) return "ship";
-  if (changePct < 0) return "sub";
+  if (changePct < 0) {
+    // 水下三級：小跌海龜、中跌潛水艇、大跌沉船。
+    if (changePct <= -5) return "wreck";
+    if (changePct <= -2) return "sub";
+    return "turtle";
+  }
   if (changePct < 1) return "ship";
   if (changePct < 3) return "heli";
   if (changePct < 6) return "jet";
@@ -409,44 +590,28 @@ function createAssets(): Assets {
     roughness = 0.8,
     extra: Partial<THREE.MeshStandardMaterialParameters> = {},
   ) => new THREE.MeshStandardMaterial({ color, roughness, metalness: 0.05, ...extra });
-  const boltShape = new THREE.Shape();
-  boltShape.moveTo(0.14, 0.56);
-  boltShape.lineTo(-0.3, -0.06);
-  boltShape.lineTo(-0.02, -0.06);
-  boltShape.lineTo(-0.16, -0.56);
-  boltShape.lineTo(0.32, 0.1);
-  boltShape.lineTo(0.02, 0.1);
-  boltShape.closePath();
-  const starShape = new THREE.Shape();
-  for (let i = 0; i < 10; i++) {
-    const radius = i % 2 === 0 ? 0.56 : 0.24;
-    const angle = (i / 10) * Math.PI * 2 + Math.PI / 2;
-    const x = Math.cos(angle) * radius;
-    const y = Math.sin(angle) * radius;
-    if (i === 0) starShape.moveTo(x, y);
-    else starShape.lineTo(x, y);
-  }
-  starShape.closePath();
   return {
     box: new THREE.BoxGeometry(1, 1, 1),
     cylinder: new THREE.CylinderGeometry(1, 1, 1, 16),
     sphere: new THREE.SphereGeometry(1, 22, 16),
     cone: new THREE.ConeGeometry(1, 1, 20),
-    torus: new THREE.TorusGeometry(1, 0.3, 10, 26),
-    bolt: new THREE.ShapeGeometry(boltShape),
-    star: new THREE.ShapeGeometry(starShape),
-    // 潛水艇艇身依深度三級綠：淺層亮綠、深海暗綠。
-    subMats: [std("#2f9e7e", 0.55), std("#1f7a63", 0.6), std("#14532f", 0.65)],
-    subAccent: std("#f2c14e", 0.6),
-    glass: std("#bfe6f5", 0.25, { metalness: 0.3 }),
+    torus: new THREE.TorusGeometry(1, 0.16, 10, 28),
+    // 潛水艇艇身依深度三級綠：淺層亮綠、深海暗綠（金屬殼面）。
+    subMats: [
+      std("#2f9e7e", 0.34, { metalness: 0.38 }),
+      std("#1f7a63", 0.38, { metalness: 0.38 }),
+      std("#14532f", 0.42, { metalness: 0.35 }),
+    ],
+    subAccent: std("#f2c14e", 0.45, { metalness: 0.3 }),
+    glass: std("#bfe6f5", 0.12, { metalness: 0.15, envMapIntensity: 1.5 }),
     lamp: std("#e8d9a0", 0.4, { emissive: "#ffdf6b", emissiveIntensity: 0.5 }),
-    white: std("#f4f6f8", 0.6),
-    red: std("#d92b3a", 0.55),
-    redDark: std("#a11d29", 0.6),
-    hullRed: std("#c94f42", 0.7),
-    metal: std("#8a94a0", 0.45, { metalness: 0.55 }),
-    dark: std("#2b3238", 0.7),
-    wood: std("#a97c50", 0.95),
+    white: std("#f4f6f8", 0.38, { metalness: 0.08 }),
+    red: std("#d92b3a", 0.38, { metalness: 0.15 }),
+    redDark: std("#a11d29", 0.42, { metalness: 0.15 }),
+    hullRed: std("#c94f42", 0.5, { metalness: 0.1 }),
+    metal: std("#8a94a0", 0.3, { metalness: 0.8 }),
+    dark: std("#2b3238", 0.55, { metalness: 0.3 }),
+    wood: std("#a97c50", 0.92),
     flameOuter: new THREE.MeshBasicMaterial({
       color: 0xf07d1a,
       transparent: true,
@@ -465,6 +630,7 @@ function createAssets(): Assets {
     }),
     matCache: new Map(),
     basicCache: new Map(),
+    modelMatCache: new Map(),
   };
 }
 
@@ -526,7 +692,7 @@ function cachedStd(
   roughness = 0.65,
   extra: Partial<THREE.MeshStandardMaterialParameters> = {},
 ): THREE.MeshStandardMaterial {
-  const key = `${color}|${roughness}|${extra.emissive ?? ""}|${extra.emissiveIntensity ?? ""}|${extra.metalness ?? ""}|${extra.side ?? ""}`;
+  const key = `${color}|${roughness}|${extra.emissive ?? ""}|${extra.emissiveIntensity ?? ""}|${extra.metalness ?? ""}|${extra.side ?? ""}|${extra.envMapIntensity ?? ""}`;
   let mat = assets.matCache.get(key);
   if (!mat) {
     mat = new THREE.MeshStandardMaterial({
@@ -552,6 +718,160 @@ function cachedBasic(
     assets.basicCache.set(key, mat);
   }
   return mat;
+}
+
+// ---------------------------------------------------------------------------
+// 現成寫實風模型（vinish.dev，CC BY 4.0）：模板非同步載入後 clone
+// 使用，統一縮放/朝向/原點（模型船頭/機頭朝 +Z，轉成場景的 +X），
+// 大小仍由 node 的 scaleBase（市值權重）決定。同級個體變化靠船型
+// 與材質換色（依代號 hash 決定，同一檔每次開啟長一樣）；模型還沒
+// 載入或載入失敗時 buildVehicle 退回程序化載具，不白屏。旋翼/
+// 螺旋槳是模型裡的獨立節點，直接拿來轉；尾焰維持程序化閃爍。
+// ---------------------------------------------------------------------------
+
+/**
+ * 船型依代號決定：帆船/漁船/貨櫃船。anchorY 是模型水線在總高
+ * 的比例（原點落在海面上）：帆船水線 1.85/13.48、漁船
+ * 1.3/7.51、貨櫃船 4.6/28.94。帆船桅杆高，長度收一點。
+ */
+const SHIP_VARIANTS: readonly {
+  key: ModelKey;
+  targetLength: number;
+  anchorY: number;
+}[] = [
+  { key: "shipSailboat", targetLength: 1.75, anchorY: 0.14 },
+  { key: "shipFishing", targetLength: 2.2, anchorY: 0.17 },
+  { key: "shipContainer", targetLength: 2.6, anchorY: 0.16 },
+];
+
+function shipVariantFor(seed: number) {
+  return (
+    SHIP_VARIANTS[(seed >> 4) % SHIP_VARIANTS.length] ?? {
+      key: "shipSailboat" as ModelKey,
+      targetLength: 1.75,
+      anchorY: 0.14,
+    }
+  );
+}
+
+/** 這檔載具需要的現成模型是否載入好了（沒好就先用程序化）。 */
+function modelReadyFor(
+  kind: VehicleKind,
+  seed: number,
+  models: Map<ModelKey, THREE.Group>,
+): boolean {
+  switch (kind) {
+    case "ship":
+      return models.has(shipVariantFor(seed).key);
+    case "heli":
+      return models.has("heli");
+    case "jet":
+      return models.has("jet");
+    case "rocket":
+      return models.has("rocket");
+    case "turtle":
+      return models.has("turtle");
+    case "sub":
+      return models.has("sub");
+    case "wreck":
+      return models.has("wreck");
+    default:
+      return false;
+  }
+}
+
+/**
+ * Clone 模型模板並換色：材質依（模型＋原材質名＋色票）快取共用，
+ * applyTint 只在建立快取材質時跑一次。幾何與模板共用不複製。
+ * 海鷗是骨骼蒙皮模型，clone 要走 SkeletonUtils 才綁得對骨架；
+ * 裝飾不投射陰影（省 shadow pass、也不搶載具焦點）。
+ */
+function cloneModel(
+  assets: Assets,
+  key: ModelKey,
+  template: THREE.Group,
+  tintKey: string,
+  applyTint: (mat: THREE.MeshStandardMaterial) => void,
+  opts: { skinned?: boolean; shadows?: boolean } = {},
+): THREE.Group {
+  const clone = (
+    opts.skinned ? skeletonClone(template) : template.clone(true)
+  ) as THREE.Group;
+  clone.traverse((obj) => {
+    if (!(obj instanceof THREE.Mesh)) return;
+    obj.castShadow = opts.shadows ?? true;
+    obj.receiveShadow = opts.shadows ?? true;
+    const swap = (mat: THREE.Material): THREE.Material => {
+      const cacheKey = `${key}|${mat.name}|${tintKey}`;
+      let cached = assets.modelMatCache.get(cacheKey);
+      if (!cached) {
+        cached = mat.clone();
+        if (cached instanceof THREE.MeshStandardMaterial) applyTint(cached);
+        assets.modelMatCache.set(cacheKey, cached);
+      }
+      return cached;
+    };
+    obj.material = Array.isArray(obj.material)
+      ? obj.material.map(swap)
+      : swap(obj.material);
+  });
+  return clone;
+}
+
+/**
+ * 統一模型尺度與原點：長度（模型 Z 軸）縮放到 targetLength，
+ * x/z 置中，y 原點放在 anchorY（0=底部、0.5=中央）處，
+ * 船頭/機頭由 +Z 轉向場景慣例的 +X。
+ */
+function normalizedModel(
+  inner: THREE.Group,
+  targetLength: number,
+  anchorY: number,
+): THREE.Group {
+  const box = new THREE.Box3().setFromObject(inner);
+  const size = box.getSize(new THREE.Vector3());
+  const center = box.getCenter(new THREE.Vector3());
+  const s = targetLength / Math.max(0.001, size.z);
+  inner.scale.setScalar(s);
+  inner.position.set(
+    -center.x * s,
+    -(box.min.y + anchorY * size.y) * s,
+    -center.z * s,
+  );
+  const wrapper = new THREE.Group();
+  wrapper.add(inner);
+  wrapper.rotation.y = Math.PI / 2;
+  return wrapper;
+}
+
+/**
+ * 裝飾模型正規化：依指定軸縮放到 target（魚/鯨魚用長度 z、
+ * 水母/海馬/燈塔/浮標用高度 y、行星/衛星用寬度 x），x/z 置中、
+ * y 原點在 anchorY 處；faceX 時把模型 +Z 朝向轉成場景的 +X
+ * （燈塔/浮標/行星不轉，衛星另外給 yaw）。
+ */
+function normalizedDecor(
+  inner: THREE.Group,
+  target: number,
+  anchorY: number,
+  axis: "x" | "y" | "z",
+  faceX = true,
+): THREE.Group {
+  const box = new THREE.Box3().setFromObject(inner);
+  const size = box.getSize(new THREE.Vector3());
+  const center = box.getCenter(new THREE.Vector3());
+  const extent = axis === "x" ? size.x : axis === "y" ? size.y : size.z;
+  const s = target / Math.max(0.001, extent);
+  inner.scale.setScalar(s);
+  inner.position.set(
+    -center.x * s,
+    -(box.min.y + anchorY * size.y) * s,
+    -center.z * s,
+  );
+  const wrapper = new THREE.Group();
+  wrapper.add(inner);
+  if (faceX) wrapper.rotation.y = Math.PI / 2;
+  return wrapper;
 }
 
 const FLAME_PAIRS: readonly (readonly [string, string])[] = [
@@ -683,9 +1003,9 @@ function buildHeli(assets: Assets, rng: () => number): VehicleRig {
 /** 戰鬥機（3~6%）：塗裝/尾翼色/尾焰色變化。面向 +X。 */
 function buildJet(assets: Assets, rng: () => number): VehicleRig {
   const group = new THREE.Group();
-  const fuselageMat = cachedStd(assets, pick(rng, ["#8a94a0", "#7d8a99", "#9aa3ad", "#6f7d8c"]), 0.45, { metalness: 0.55 });
-  const accentMat = cachedStd(assets, pick(rng, ["#a11d29", "#c0392b", "#8e2a4a", "#d35400", "#7d3c98"]), 0.6);
-  const canopyMat = cachedStd(assets, pick(rng, ["#bfe6f5", "#a8d8ea", "#f6d8a8"]), 0.25, { metalness: 0.3 });
+  const fuselageMat = cachedStd(assets, pick(rng, ["#8a94a0", "#7d8a99", "#9aa3ad", "#6f7d8c"]), 0.3, { metalness: 0.78 });
+  const accentMat = cachedStd(assets, pick(rng, ["#a11d29", "#c0392b", "#8e2a4a", "#d35400", "#7d3c98"]), 0.42, { metalness: 0.25 });
+  const canopyMat = cachedStd(assets, pick(rng, ["#bfe6f5", "#a8d8ea", "#f6d8a8"]), 0.1, { metalness: 0.2, envMapIntensity: 1.6 });
   const fuselage = part(assets.cylinder, fuselageMat, 0.2, 1.5, 0.2, -0.1, 0, 0);
   fuselage.rotation.z = Math.PI / 2;
   group.add(fuselage);
@@ -705,12 +1025,28 @@ function buildJet(assets: Assets, rng: () => number): VehicleRig {
     group.add(tail);
   }
   group.add(part(assets.box, accentMat, 0.36, 0.42, 0.045, -0.8, 0.22, 0));
-  // 尾焰（顏色變化、閃爍）。
-  const [flameColor] = pick(rng, FLAME_PAIRS);
+  // 進氣口（機身兩側暗色）＋翼下飛彈＋機身條紋，細節升級。
+  for (const side of [-1, 1]) {
+    group.add(part(assets.box, assets.dark, 0.42, 0.16, 0.1, -0.05, -0.08, side * 0.24));
+    const missile = part(assets.cylinder, assets.white, 0.055, 0.52, 0.055, -0.32, -0.16, side * 0.62);
+    missile.rotation.z = Math.PI / 2;
+    group.add(missile);
+    const missileTip = part(assets.cone, accentMat, 0.055, 0.16, 0.055, -0.0, -0.16, side * 0.62);
+    missileTip.rotation.z = -Math.PI / 2;
+    group.add(missileTip);
+  }
+  const spine = part(assets.box, accentMat, 0.9, 0.05, 0.1, -0.25, 0.19, 0);
+  group.add(spine);
+  // 尾焰（顏色變化、閃爍）＋內焰。
+  const [flameColor, flameInnerColor] = pick(rng, FLAME_PAIRS);
   const flame = part(assets.cone, cachedBasic(assets, flameColor, 0.85), 0.16, 0.62, 0.16, -1.18, 0, 0) as THREE.Mesh;
   flame.rotation.z = Math.PI / 2;
   flame.castShadow = false;
   group.add(flame);
+  const jetInner = part(assets.cone, cachedBasic(assets, flameInnerColor, 0.95), 0.09, 0.4, 0.09, -1.05, 0, 0);
+  jetInner.rotation.z = Math.PI / 2;
+  jetInner.castShadow = false;
+  group.add(jetInner);
   return { group, rotor: null, propeller: null, flame };
 }
 
@@ -768,11 +1104,11 @@ const SUB_HULLS: readonly (readonly string[])[] = [
   ["#14532f", "#0f4a3a", "#175433", "#0d3f4a"],
 ];
 
-/** 潛水艇（下跌）：艇身色（深度級內變化）/條紋/燈色/帆罩形狀變化。面向 +X。 */
+/** 潛水艇（中跌 2~5%）：艇身色（深度級內變化）/條紋/燈色/帆罩形狀變化。面向 +X。 */
 function buildSub(assets: Assets, bucket: number, rng: () => number): VehicleRig {
   const group = new THREE.Group();
-  const hull = cachedStd(assets, pick(rng, SUB_HULLS[bucket] ?? SUB_HULLS[0] as readonly string[]), 0.55 + bucket * 0.05);
-  const accentMat = cachedStd(assets, pick(rng, ["#f2c14e", "#e07a3f", "#cfd8dc", "#64b6ac", "#d9a441"]), 0.6);
+  const hull = cachedStd(assets, pick(rng, SUB_HULLS[bucket] ?? SUB_HULLS[0] as readonly string[]), 0.34 + bucket * 0.04, { metalness: 0.38 });
+  const accentMat = cachedStd(assets, pick(rng, ["#f2c14e", "#e07a3f", "#cfd8dc", "#64b6ac", "#d9a441"]), 0.42, { metalness: 0.35 });
   const lampColor = pick(rng, ["#ffdf6b", "#ffd1a9", "#bfe6f5", "#c5f0c0"]);
   const lampMat = cachedStd(assets, "#e8d9a0", 0.4, { emissive: lampColor, emissiveIntensity: 0.5 });
   // 艇身長寬微差。
@@ -810,6 +1146,10 @@ function buildSub(assets: Assets, bucket: number, rng: () => number): VehicleRig
       const port = part(assets.sphere, lampMat, 0.07, 0.07, 0.035, wx, 0.02, side * (girth - 0.015));
       port.castShadow = false;
       group.add(port);
+      // 舷窗金屬框圈。
+      const rim = part(assets.torus, assets.metal, 0.075, 0.075, 0.075, wx, 0.02, side * (girth - 0.01));
+      rim.castShadow = false;
+      group.add(rim);
     }
   }
   // 艏燈＋光束（深處更明顯，燈色跟著變化）。
@@ -830,6 +1170,15 @@ function buildSub(assets: Assets, bucket: number, rng: () => number): VehicleRig
   beam.position.set(hullLen + 0.8, -0.08, 0);
   beam.renderOrder = 2;
   group.add(beam);
+  // 艏水平舵（兩側小翼）＋艇尾錐。
+  for (const side of [-1, 1]) {
+    const plane = part(assets.box, hull, 0.34, 0.04, 0.3, hullLen - 0.42, -0.04, side * (girth + 0.1));
+    plane.rotation.y = side * 0.3;
+    group.add(plane);
+  }
+  const stern = part(assets.cone, hull, girth * 0.72, 0.42, girth * 0.72, -hullLen - 0.08, 0, 0);
+  stern.rotation.z = Math.PI / 2;
+  group.add(stern);
   // 尾舵＋螺旋槳（旋轉，顏色跟條紋）。
   group.add(part(assets.box, hull, 0.3, 0.62, 0.05, -hullLen + 0.03, 0.12, 0));
   group.add(part(assets.box, hull, 0.3, 0.05, 0.62, -hullLen + 0.03, 0, 0));
@@ -841,427 +1190,477 @@ function buildSub(assets: Assets, bucket: number, rng: () => number): VehicleRig
   return { group, rotor: null, propeller, flame: null };
 }
 
-/**
- * 產業主題配件（證交所 33 類＋ETF／其他）：載具分級不變（漲跌決定
- * 船/直升機/戰鬥機/火箭/潛水艇），產業類別決定掛在載具側上方的
- * 主題物件，一眼同時讀到漲跌程度與股票身分。簡單幾何、低面數，
- * 每件約 1.1 單位見方、原點置中，材質走快取共用；緩慢旋轉讓
- * 各角度都看得出形狀。查無分類（null）用 ETF 籃子配件。
- */
-function buildIndustryAccessory(assets: Assets, industryCode: string | null): THREE.Group {
-  const group = new THREE.Group();
-  const mat = (color: string, roughness = 0.65) => cachedStd(assets, color, roughness);
-  const glow = (color: string) =>
-    cachedStd(assets, color, 0.4, { emissive: color, emissiveIntensity: 0.45 });
-  const add = (
-    geo: THREE.BufferGeometry,
-    material: THREE.Material,
-    sx: number,
-    sy: number,
-    sz: number,
-    x = 0,
-    y = 0,
-    z = 0,
-  ): Mesh => {
-    const mesh = part(geo, material, sx, sy, sz, x, y, z);
-    group.add(mesh);
-    return mesh;
-  };
-  const { box, cylinder, sphere, cone, torus } = assets;
 
-  switch (industryCode) {
-    case "01": // 水泥工業：筒倉
-      add(cylinder, mat("#b8c0c7"), 0.34, 0.92, 0.34, 0, -0.08);
-      add(cone, mat("#7d8a99"), 0.4, 0.34, 0.4, 0, 0.55);
-      add(cylinder, mat("#e0672f"), 0.355, 0.14, 0.355, 0, 0.12);
-      break;
-    case "02": // 食品工業：餐盒
-      add(box, mat("#e07a3f"), 0.92, 0.34, 0.68, 0, -0.18);
-      add(box, mat("#f4f6f8"), 0.98, 0.12, 0.74, 0, 0.05);
-      add(sphere, mat("#7fb069"), 0.17, 0.12, 0.17, -0.24, 0.16);
-      add(sphere, mat("#d92b3a"), 0.15, 0.11, 0.15, 0.08, 0.16);
-      add(sphere, mat("#f2c14e"), 0.14, 0.1, 0.14, 0.34, 0.15);
-      break;
-    case "03": // 塑膠工業：塑膠瓶
-      add(cylinder, mat("#4fc3f7", 0.35), 0.3, 0.72, 0.3, 0, -0.18);
-      add(cone, mat("#4fc3f7", 0.35), 0.3, 0.3, 0.3, 0, 0.33);
-      add(cylinder, mat("#d92b3a"), 0.14, 0.18, 0.14, 0, 0.56);
-      add(cylinder, mat("#f4f6f8"), 0.315, 0.3, 0.315, 0, -0.2);
-      break;
-    case "04": // 紡織纖維：線軸
-      add(cylinder, mat("#c2185b"), 0.3, 0.66, 0.3);
-      add(cylinder, mat("#a97c50", 0.9), 0.42, 0.12, 0.42, 0, 0.4);
-      add(cylinder, mat("#a97c50", 0.9), 0.42, 0.12, 0.42, 0, -0.4);
-      add(cylinder, mat("#f2b8c6"), 0.315, 0.12, 0.315, 0, 0.14);
-      add(cylinder, mat("#f2b8c6"), 0.315, 0.12, 0.315, 0, -0.14);
-      break;
-    case "05": { // 電機機械：齒輪
-      const gear = mat("#8a94a0", 0.45);
-      const disc = add(cylinder, gear, 0.38, 0.2, 0.38);
-      disc.rotation.x = Math.PI / 2;
-      for (let i = 0; i < 8; i++) {
-        const angle = (i / 8) * Math.PI * 2;
-        const tooth = add(box, gear, 0.17, 0.24, 0.2, Math.cos(angle) * 0.46, Math.sin(angle) * 0.46);
-        tooth.rotation.z = angle - Math.PI / 2;
-      }
-      const hub = add(cylinder, mat("#2b3238"), 0.15, 0.24, 0.15);
-      hub.rotation.x = Math.PI / 2;
-      break;
-    }
-    case "06": { // 電器電纜：閃電
-      const bolt = add(assets.bolt, cachedStd(assets, "#f7c948", 0.4, {
-        emissive: "#f7c948",
-        emissiveIntensity: 0.5,
-        side: THREE.DoubleSide,
-      }), 1.25, 1.25, 1);
-      bolt.castShadow = false;
-      break;
-    }
-    case "08": // 玻璃陶瓷：花瓶
-      add(sphere, mat("#7fb3d5", 0.3), 0.36, 0.44, 0.36, 0, -0.16);
-      add(cylinder, mat("#7fb3d5", 0.3), 0.17, 0.36, 0.17, 0, 0.34);
-      add(torus, mat("#4a90c4", 0.3), 0.18, 0.18, 0.18, 0, 0.52).rotation.x = Math.PI / 2;
-      add(sphere, mat("#fb7185"), 0.13, 0.13, 0.13, 0.1, 0.62);
-      break;
-    case "09": { // 造紙工業：紙捲
-      const roll = add(cylinder, mat("#f4f6f8", 0.85), 0.38, 0.72, 0.38);
-      roll.rotation.z = Math.PI / 2;
-      const core = add(cylinder, mat("#a97c50", 0.9), 0.14, 0.76, 0.14);
-      core.rotation.z = Math.PI / 2;
-      add(box, mat("#fdfdfd", 0.85), 0.62, 0.5, 0.03, 0.06, -0.5, 0.3);
-      break;
-    }
-    case "10": // 鋼鐵工業：H 型鋼樑
-      add(box, mat("#6f7d8c", 0.45), 1.0, 0.16, 0.52, 0, 0.36);
-      add(box, mat("#6f7d8c", 0.45), 1.0, 0.16, 0.52, 0, -0.36);
-      add(box, mat("#55636f", 0.45), 1.0, 0.6, 0.14);
-      break;
-    case "11": { // 橡膠工業：輪胎
-      add(torus, mat("#2b3238", 0.9), 0.42, 0.42, 0.42);
-      const hub = add(cylinder, mat("#b8c0c7", 0.45), 0.2, 0.22, 0.2);
-      hub.rotation.x = Math.PI / 2;
-      for (let i = 0; i < 5; i++) {
-        const angle = (i / 5) * Math.PI * 2;
-        add(sphere, mat("#8a94a0", 0.45), 0.055, 0.055, 0.055, Math.cos(angle) * 0.13, Math.sin(angle) * 0.13, 0.12);
-      }
-      break;
-    }
-    case "12": // 汽車工業：小汽車
-      add(box, mat("#d92b3a", 0.5), 1.04, 0.3, 0.52, 0, -0.14);
-      add(box, mat("#bfe6f5", 0.3), 0.52, 0.3, 0.48, -0.06, 0.16);
-      add(box, mat("#a11d29", 0.5), 0.58, 0.09, 0.52, -0.06, 0.35);
-      for (const wx of [-0.34, 0.34]) {
-        for (const wz of [-0.27, 0.27]) {
-          const wheel = add(cylinder, mat("#2b3238", 0.9), 0.15, 0.1, 0.15, wx, -0.36, wz);
-          wheel.rotation.x = Math.PI / 2;
-        }
-      }
-      break;
-    case "14": { // 建材營造：吊車
-      const crane = mat("#f2a541", 0.6);
-      add(box, crane, 0.14, 1.05, 0.14, -0.34, 0);
-      add(box, crane, 1.06, 0.12, 0.12, 0.08, 0.52);
-      add(box, mat("#2b3238"), 0.24, 0.2, 0.2, -0.42, 0.36);
-      const cable = add(cylinder, mat("#2b3238"), 0.02, 0.52, 0.02, 0.48, 0.24);
-      cable.castShadow = false;
-      add(box, mat("#b8c0c7"), 0.3, 0.24, 0.3, 0.48, -0.12);
-      add(box, crane, 0.44, 0.1, 0.3, -0.34, -0.56);
-      break;
-    }
-    case "15": { // 航運業：錨
-      const anchor = mat("#3a5a78", 0.5);
-      add(torus, anchor, 0.15, 0.15, 0.15, 0, 0.48);
-      add(cylinder, anchor, 0.055, 0.88, 0.055, 0, -0.02);
-      const cross = add(cylinder, anchor, 0.045, 0.56, 0.045, 0, 0.24);
-      cross.rotation.z = Math.PI / 2;
-      for (const side of [-1, 1]) {
-        const arm = add(box, anchor, 0.52, 0.1, 0.1, side * 0.24, -0.42);
-        arm.rotation.z = side * 0.55;
-        const fluke = add(cone, anchor, 0.15, 0.3, 0.08, side * 0.46, -0.26);
-        fluke.rotation.z = side * -0.5;
-      }
-      break;
-    }
-    case "16": { // 觀光餐旅：行李箱
-      add(box, mat("#2a9d8f", 0.6), 0.72, 0.92, 0.34, 0, -0.06);
-      add(box, mat("#f2c14e"), 0.74, 0.14, 0.36, 0, 0.12);
-      add(box, mat("#f2c14e"), 0.74, 0.14, 0.36, 0, -0.3);
-      const handle = add(torus, mat("#2b3238"), 0.18, 0.18, 0.18, 0, 0.48);
-      handle.scale.z = 0.35;
-      for (const wx of [-0.24, 0.24]) {
-        add(sphere, mat("#2b3238", 0.9), 0.09, 0.09, 0.09, wx, -0.58);
-      }
-      break;
-    }
-    case "17": { // 金融保險：金幣堆
-      const gold = mat("#f2c14e", 0.35);
-      const coin = add(cylinder, gold, 0.4, 0.13, 0.4, 0, 0.22);
-      coin.rotation.x = Math.PI / 2 - 0.18;
-      const ring = add(torus, mat("#d9a441", 0.35), 0.27, 0.27, 0.27, 0, 0.24, 0.05);
-      ring.rotation.x = -0.18;
-      add(cylinder, gold, 0.34, 0.12, 0.34, -0.14, -0.34);
-      add(cylinder, mat("#d9a441", 0.35), 0.3, 0.12, 0.3, 0.2, -0.46);
-      break;
-    }
-    case "18": { // 貿易百貨：購物袋
-      add(box, mat("#e0672f", 0.7), 0.74, 0.86, 0.4, 0, -0.1);
-      add(box, mat("#f4f6f8"), 0.76, 0.16, 0.42, 0, 0.22);
-      const handle = add(torus, mat("#a11d29"), 0.22, 0.22, 0.22, 0, 0.42);
-      handle.scale.z = 0.3;
-      add(sphere, mat("#f4f6f8"), 0.13, 0.13, 0.05, 0, -0.14, 0.21);
-      break;
-    }
-    case "21": { // 化學工業：燒瓶（錐形瓶身，寬底窄口）
-      add(cone, mat("#64b6ac", 0.3), 0.44, 0.78, 0.44, 0, -0.16);
-      add(cylinder, mat("#64b6ac", 0.3), 0.13, 0.4, 0.13, 0, 0.4);
-      add(cylinder, mat("#2a9d8f", 0.4), 0.36, 0.3, 0.36, 0, -0.38);
-      add(sphere, glow("#bfe6f5"), 0.09, 0.09, 0.09, 0.16, 0.68);
-      add(sphere, glow("#bfe6f5"), 0.065, 0.065, 0.065, -0.1, 0.8);
-      break;
-    }
-    case "22": // 生技醫療：醫療十字
-      add(box, mat("#f4f6f8", 0.55), 0.92, 0.92, 0.2);
-      add(box, mat("#d92b3a", 0.5), 0.26, 0.68, 0.1, 0, 0, 0.13);
-      add(box, mat("#d92b3a", 0.5), 0.68, 0.26, 0.1, 0, 0, 0.13);
-      break;
-    case "23": { // 油電燃氣：油桶＋火焰
-      add(cylinder, mat("#37474f", 0.6), 0.34, 0.84, 0.34, 0, -0.14);
-      add(cylinder, mat("#f2a541"), 0.355, 0.12, 0.355, 0, 0.08);
-      add(cylinder, mat("#f2a541"), 0.355, 0.12, 0.355, 0, -0.36);
-      const flame = add(cone, glow("#f07d1a"), 0.18, 0.44, 0.18, 0, 0.52);
-      flame.castShadow = false;
-      const inner = add(cone, glow("#ffd23f"), 0.1, 0.3, 0.1, 0, 0.48);
-      inner.castShadow = false;
-      break;
-    }
-    case "24": { // 半導體業：晶片
-      add(box, mat("#263238", 0.5), 0.78, 0.78, 0.16);
-      add(box, mat("#4fc3f7", 0.4), 0.42, 0.42, 0.06, 0, 0, 0.1);
-      const pin = mat("#cfd8dc", 0.4);
-      for (let i = 0; i < 4; i++) {
-        const offset = -0.3 + i * 0.2;
-        add(box, pin, 0.09, 0.2, 0.08, offset, 0.48);
-        add(box, pin, 0.09, 0.2, 0.08, offset, -0.48);
-        add(box, pin, 0.2, 0.09, 0.08, 0.48, offset);
-        add(box, pin, 0.2, 0.09, 0.08, -0.48, offset);
-      }
-      break;
-    }
-    case "25": // 電腦及週邊設備：螢幕＋鍵盤
-      add(box, mat("#2b3238", 0.5), 0.98, 0.66, 0.09, 0, 0.18);
-      add(box, glow("#4a90c4"), 0.86, 0.54, 0.04, 0, 0.18, 0.05);
-      add(box, mat("#2b3238", 0.5), 0.14, 0.26, 0.08, 0, -0.28);
-      add(box, mat("#8a94a0", 0.5), 0.86, 0.08, 0.34, 0, -0.48, 0.1);
-      break;
-    case "26": { // 光電業：燈泡
-      const bulb = add(sphere, glow("#ffd23f"), 0.36, 0.42, 0.36, 0, 0.14);
-      bulb.castShadow = false;
-      add(cylinder, mat("#8a94a0", 0.45), 0.17, 0.26, 0.17, 0, -0.4);
-      add(cylinder, mat("#5d6871", 0.45), 0.13, 0.12, 0.13, 0, -0.58);
-      for (let i = 0; i < 6; i++) {
-        const angle = (i / 6) * Math.PI * 2 + 0.3;
-        const ray = add(box, glow("#f7c948"), 0.05, 0.2, 0.05, Math.cos(angle) * 0.52, 0.14 + Math.sin(angle) * 0.52);
-        ray.rotation.z = angle - Math.PI / 2;
-        ray.castShadow = false;
-      }
-      break;
-    }
-    case "27": { // 通信網路業：衛星碟
-      const dish = add(cone, mat("#cfd8dc", 0.5), 0.52, 0.34, 0.52, 0, 0.22);
-      dish.rotation.x = Math.PI + 0.7;
-      add(cylinder, mat("#5d6871", 0.5), 0.07, 0.62, 0.07, 0, -0.32);
-      add(box, mat("#5d6871", 0.5), 0.52, 0.1, 0.4, 0, -0.62);
-      const arm = add(cylinder, mat("#2b3238"), 0.03, 0.55, 0.03, 0, 0.34, 0.22);
-      arm.rotation.x = 0.9;
-      add(sphere, glow("#4fc3f7"), 0.09, 0.09, 0.09, 0, 0.44, 0.42);
-      break;
-    }
-    case "28": { // 電子零組件業：電路板
-      add(box, mat("#1e7a52", 0.6), 0.98, 0.78, 0.1);
-      add(box, mat("#263238", 0.5), 0.36, 0.28, 0.1, -0.18, 0.1, 0.09);
-      const cap1 = add(cylinder, mat("#4a90c4", 0.45), 0.11, 0.3, 0.11, 0.3, 0.16, 0.14);
-      cap1.rotation.x = Math.PI / 2;
-      const cap2 = add(cylinder, mat("#f2c14e", 0.45), 0.09, 0.24, 0.09, 0.32, -0.18, 0.12);
-      cap2.rotation.x = Math.PI / 2;
-      const trace = glow("#a7f3d0");
-      add(box, trace, 0.7, 0.045, 0.03, 0, -0.3, 0.07).castShadow = false;
-      add(box, trace, 0.045, 0.5, 0.03, -0.38, -0.05, 0.07).castShadow = false;
-      break;
-    }
-    case "29": // 電子通路業：紙箱
-      add(box, mat("#c99a63", 0.9), 0.88, 0.78, 0.72, 0, -0.08);
-      add(box, mat("#a97c50", 0.9), 0.9, 0.14, 0.2, 0, 0.34);
-      add(box, mat("#f4f6f8", 0.85), 0.34, 0.26, 0.04, 0.12, -0.06, 0.38);
-      add(box, mat("#d92b3a"), 0.36, 0.08, 0.04, 0.12, 0.02, 0.4);
-      break;
-    case "30": { // 資訊服務業：程式括號 </>
-      const bracket = glow("#4fc3f7");
-      for (const side of [-1, 1]) {
-        const top = add(box, bracket, 0.42, 0.13, 0.13, side * 0.34, 0.2);
-        top.rotation.z = side * -0.72;
-        const bottom = add(box, bracket, 0.42, 0.13, 0.13, side * 0.34, -0.2);
-        bottom.rotation.z = side * 0.72;
-      }
-      const slash = add(box, glow("#f2c14e"), 0.12, 0.82, 0.12);
-      slash.rotation.z = 0.42;
-      break;
-    }
-    case "31": { // 其他電子業：電路節點
-      add(sphere, glow("#7c6ff0"), 0.2, 0.2, 0.2);
-      const nodeMat = mat("#5d6871", 0.5);
-      const ends: [number, number][] = [[-0.46, 0.36], [0.48, 0.3], [0.02, -0.5]];
-      for (const [ex, ey] of ends) {
-        const len = Math.hypot(ex, ey);
-        const arm = add(cylinder, nodeMat, 0.04, len, 0.04, ex / 2, ey / 2);
-        arm.rotation.z = Math.atan2(ey, ex) - Math.PI / 2;
-        add(sphere, glow("#4fc3f7"), 0.13, 0.13, 0.13, ex, ey);
-      }
-      break;
-    }
-    case "32": // 文化創意業：調色盤
-      add(sphere, mat("#e8dcc8", 0.8), 0.52, 0.42, 0.1);
-      add(sphere, mat("#d92b3a"), 0.11, 0.11, 0.06, -0.26, 0.18, 0.1);
-      add(sphere, mat("#f2c14e"), 0.11, 0.11, 0.06, 0.02, 0.28, 0.1);
-      add(sphere, mat("#4a90c4"), 0.11, 0.11, 0.06, 0.28, 0.08, 0.1);
-      add(sphere, mat("#7fb069"), 0.11, 0.11, 0.06, -0.08, -0.22, 0.1);
-      break;
-    case "33": { // 農業科技業：幼苗
-      add(sphere, mat("#8a5a3b", 0.95), 0.44, 0.18, 0.36, 0, -0.48);
-      add(cylinder, mat("#2e7d32", 0.7), 0.045, 0.72, 0.045, 0, -0.08);
-      const leafL = add(sphere, mat("#43a047", 0.7), 0.34, 0.14, 0.08, -0.26, 0.28);
-      leafL.rotation.z = 0.65;
-      const leafR = add(sphere, mat("#66bb6a", 0.7), 0.34, 0.14, 0.08, 0.26, 0.4);
-      leafR.rotation.z = -0.65;
-      break;
-    }
-    case "34": { // 電子商務業：購物車
-      add(box, mat("#4a90c4", 0.55), 0.86, 0.48, 0.5, 0.02, 0.08);
-      add(box, mat("#bfe6f5", 0.55), 0.88, 0.12, 0.52, 0.02, 0.34);
-      const handle = add(cylinder, mat("#2b3238"), 0.04, 0.44, 0.04, -0.52, 0.3);
-      handle.rotation.x = Math.PI / 2;
-      for (const wx of [-0.3, 0.34]) {
-        const wheel = add(cylinder, mat("#2b3238", 0.9), 0.13, 0.09, 0.13, wx, -0.42);
-        wheel.rotation.x = Math.PI / 2;
-      }
-      break;
-    }
-    case "35": { // 綠能環保：風力發電機
-      add(cylinder, mat("#cfd8dc", 0.55), 0.06, 0.95, 0.06, 0, -0.22);
-      const bladeMat = mat("#f4f6f8", 0.55);
-      for (let i = 0; i < 3; i++) {
-        const angle = (i / 3) * Math.PI * 2 + 0.5;
-        const blade = add(box, bladeMat, 0.13, 0.52, 0.04, Math.cos(angle) * 0.3, 0.34 + Math.sin(angle) * 0.3, 0.08);
-        blade.rotation.z = angle - Math.PI / 2;
-      }
-      add(sphere, mat("#2a9d8f", 0.55), 0.13, 0.13, 0.13, 0, 0.34, 0.1);
-      break;
-    }
-    case "36": // 數位雲端：雲
-      add(sphere, mat("#eaf6fd", 0.7), 0.42, 0.3, 0.3, -0.24, -0.1);
-      add(sphere, mat("#ffffff", 0.7), 0.46, 0.38, 0.34, 0.14, 0.08);
-      add(sphere, mat("#d6ecfa", 0.7), 0.34, 0.26, 0.28, 0.42, -0.12);
-      add(box, mat("#eaf6fd", 0.7), 0.96, 0.24, 0.5, 0.04, -0.24);
-      break;
-    case "37": { // 運動休閒：籃球
-      add(sphere, mat("#e07a3f", 0.75), 0.46, 0.46, 0.46);
-      const seam = mat("#7a3b1e", 0.8);
-      add(torus, seam, 0.46, 0.46, 0.46).scale.set(0.46, 0.46, 0.08);
-      const vertical = add(torus, seam, 0.46, 0.46, 0.46);
-      vertical.rotation.y = Math.PI / 2;
-      vertical.scale.set(0.46, 0.46, 0.08);
-      break;
-    }
-    case "38": { // 居家生活：房子
-      add(box, mat("#f6e3c5", 0.85), 0.78, 0.62, 0.66, 0, -0.2);
-      const roof = add(cone, mat("#c94f42", 0.8), 0.68, 0.5, 0.68, 0, 0.36);
-      roof.rotation.y = Math.PI / 4;
-      add(box, mat("#8a5a3b", 0.9), 0.24, 0.4, 0.06, 0, -0.3, 0.35);
-      add(box, glow("#ffd23f"), 0.18, 0.18, 0.05, -0.24, -0.08, 0.35).castShadow = false;
-      break;
-    }
-    case "91": { // 存託憑證：證書捲軸
-      add(box, mat("#fdf6e3", 0.85), 0.84, 0.98, 0.06);
-      const topRoll = add(cylinder, mat("#e8d9a0", 0.85), 0.1, 0.92, 0.1, 0, 0.52);
-      topRoll.rotation.z = Math.PI / 2;
-      const bottomRoll = add(cylinder, mat("#e8d9a0", 0.85), 0.1, 0.92, 0.1, 0, -0.52);
-      bottomRoll.rotation.z = Math.PI / 2;
-      add(sphere, mat("#d92b3a", 0.6), 0.14, 0.14, 0.06, 0.2, -0.24, 0.06);
-      add(box, mat("#8a94a0", 0.7), 0.56, 0.07, 0.03, -0.04, 0.24, 0.05);
-      add(box, mat("#8a94a0", 0.7), 0.56, 0.07, 0.03, -0.04, 0.02, 0.05);
-      break;
-    }
-    case "20": { // 其他業：星星
-      const star = add(assets.star, cachedStd(assets, "#f2c14e", 0.45, {
-        emissive: "#f2c14e",
-        emissiveIntensity: 0.35,
-        side: THREE.DoubleSide,
-      }), 1.15, 1.15, 1);
-      star.castShadow = false;
-      break;
-    }
-    default: { // ETF／其他（或查無分類）：一籃子成分股
-      add(box, mat("#8a6d4b", 0.9), 0.92, 0.5, 0.62, 0, -0.28);
-      add(box, mat("#a97c50", 0.9), 0.98, 0.12, 0.68, 0, -0.02);
-      const handle = add(torus, mat("#6d543a", 0.9), 0.34, 0.34, 0.34, 0, 0.14);
-      handle.scale.z = 0.25;
-      add(sphere, mat("#f2c14e", 0.4), 0.17, 0.17, 0.17, -0.26, 0.1);
-      add(sphere, mat("#4fc3f7", 0.4), 0.15, 0.15, 0.15, 0.05, 0.16);
-      add(sphere, mat("#fb7185", 0.4), 0.14, 0.14, 0.14, 0.32, 0.08);
-      break;
-    }
+/**
+ * 程序化海龜（小跌 0~2%，模型載入前/失敗時墊著）：扁圓龜殼＋
+ * 殼紋環＋腹甲、頭＋眼睛、四隻鰭狀肢（tick 上下划水）＋小尾巴。
+ * 龜殼/皮膚配色依代號變化。面向 +X，鰭在模型空間以 z 軸為
+ * 划水軸（與模型海龜同一套 tick 邏輯：side 是左右）。
+ */
+function buildTurtle(assets: Assets, rng: () => number): VehicleRig {
+  const group = new THREE.Group();
+  const shellMat = cachedStd(
+    assets,
+    pick(rng, ["#4a7c59", "#5d8a4a", "#3f7a6a", "#6b8f4e", "#527a52"]),
+    0.55,
+    { envMapIntensity: 0.7 },
+  );
+  const skinMat = cachedStd(
+    assets,
+    pick(rng, ["#7fae7a", "#8fbc8f", "#6f9e72", "#9db98a"]),
+    0.7,
+  );
+  const plastronMat = cachedStd(assets, "#d9c98a", 0.75);
+  // 龜殼（扁橢球）＋腹甲＋殼緣環。
+  group.add(part(assets.sphere, shellMat, 0.78, 0.3, 0.62, 0, 0.06, 0));
+  group.add(part(assets.sphere, plastronMat, 0.68, 0.16, 0.54, 0, -0.1, 0));
+  const rim = part(assets.torus, shellMat, 0.66, 0.1, 0.66, 0, -0.04, 0);
+  rim.rotation.x = Math.PI / 2;
+  rim.scale.set(1.18, 0.94, 1);
+  group.add(rim);
+  // 殼紋：中央一列盾片（扁橢球微凸）。
+  for (let i = 0; i < 4; i++) {
+    const scute = part(
+      assets.sphere,
+      skinMat,
+      0.2,
+      0.07,
+      0.24,
+      -0.42 + i * 0.28,
+      0.3 - Math.abs(i - 1.5) * 0.045,
+      0,
+    );
+    scute.castShadow = false;
+    group.add(scute);
   }
-  return group;
+  // 頭（樞紐在頸部，tick 輕點）＋眼睛＋小尾巴。
+  const head = new THREE.Group();
+  head.position.set(0.72, 0.02, 0);
+  head.add(part(assets.sphere, skinMat, 0.24, 0.17, 0.17, 0.14, 0, 0));
+  for (const side of [-1, 1]) {
+    const eye = part(assets.sphere, assets.dark, 0.045, 0.045, 0.03, 0.3, 0.06, side * 0.12);
+    eye.castShadow = false;
+    head.add(eye);
+  }
+  group.add(head);
+  const tail = part(assets.cone, skinMat, 0.09, 0.3, 0.09, -0.86, -0.04, 0);
+  tail.rotation.z = Math.PI / 2;
+  group.add(tail);
+  // 四隻鰭狀肢：前鰭大、後鰭小，樞紐在殼緣，tick 上下划。
+  // 程序化海龜面向 +X、鰭沿 z 伸出，划水繞 x 軸（sign=-side
+  // 讓左右鰭同上同下）。
+  const flippers: VehicleRig["flippers"] = [];
+  for (const side of [-1, 1] as const) {
+    const front = new THREE.Group();
+    front.position.set(0.42, -0.06, side * 0.5);
+    const frontFin = part(assets.sphere, skinMat, 0.16, 0.05, 0.52, 0, 0, side * 0.42);
+    frontFin.rotation.y = side * -0.35;
+    front.add(frontFin);
+    group.add(front);
+    flippers.push({ node: front, axis: "x", sign: side === 1 ? -1 : 1, hind: false });
+    const hind = new THREE.Group();
+    hind.position.set(-0.5, -0.08, side * 0.46);
+    const hindFin = part(assets.sphere, skinMat, 0.13, 0.045, 0.36, 0, 0, side * 0.28);
+    hindFin.rotation.y = side * 0.4;
+    hind.add(hindFin);
+    group.add(hind);
+    flippers.push({ node: hind, axis: "x", sign: side === 1 ? -1 : 1, hind: true });
+  }
+  return { group, rotor: null, propeller: null, flame: null, flippers, head, headAxis: "z" };
 }
 
-/** 配件在各載具上的位置（側上方，避開名稱標籤與旋翼/尾焰）。 */
-const ACCESSORY_OFFSET: Record<VehicleKind, [number, number, number]> = {
-  ship: [0.86, 0.72, 0.42],
-  heli: [0.72, 0.28, 0.58],
-  jet: [0.62, 0.58, 0.48],
-  rocket: [0.66, 0.42, 0.34],
-  sub: [0.78, 0.78, 0.44],
-};
+/**
+ * 現成模型海龜（vinish.dev Sea Turtle，半寫實：殼紋貼圖、頭/
+ * 尾/四鰭獨立節點）：水平游泳姿勢，tick 划前鰭、後鰭反相擺、
+ * 身體緩慢漂游微傾。龜殼色相依代號微調（綠/橄欖/棕綠家族），
+ * 皮膚跟著淺一點。模型鰭沿 ±X 伸出、划水繞 z 軸。
+ */
+function buildModelTurtle(
+  assets: Assets,
+  models: Map<ModelKey, THREE.Group>,
+  rng: () => number,
+): VehicleRig | null {
+  const template = models.get("turtle");
+  if (!template) return null;
+  const tint = pick(rng, ["#ffffff", "#e6f2d8", "#d8ecd2", "#f2ecd8", "#d2e8e0"]);
+  const inner = cloneModel(assets, "turtle", template, tint, (mat) => {
+    if (mat.name === "Turtle_Shell" || mat.name === "Turtle_Skin") {
+      mat.color.multiply(new THREE.Color(tint));
+    }
+  });
+  const group = new THREE.Group();
+  group.add(normalizedModel(inner, 1.75, 0.5));
+  const flipper = (
+    name: string,
+    sign: 1 | -1,
+    hind: boolean,
+  ): NonNullable<VehicleRig["flippers"]>[number] | null => {
+    const node = inner.getObjectByName(name);
+    return node ? { node, axis: "z", sign, hind } : null;
+  };
+  const flippers = [
+    flipper("Flipper_L", 1, false),
+    flipper("Flipper_R", -1, false),
+    flipper("Flipper_H_L", 1, true),
+    flipper("Flipper_H_R", -1, true),
+  ].filter((f): f is NonNullable<typeof f> => f != null);
+  return {
+    group,
+    rotor: null,
+    propeller: null,
+    flame: null,
+    flippers,
+    head: inner.getObjectByName("Head") ?? null,
+    headAxis: "x",
+  };
+}
+
+/**
+ * 沉船（大跌 5% 以上）：歪斜船身（船頭下沉＋側傾）、斷桅＋破帆、
+ * 海藻斑、破損木板，tick 緩慢搖晃像還在下沉；場景沒有海底，
+ * 停在跌幅對應的深度。船身/帆色依代號變化。面向 +X。
+ */
+function buildWreck(assets: Assets, rng: () => number): VehicleRig {
+  const group = new THREE.Group();
+  const hullMat = cachedStd(assets, pick(rng, ["#5d6d5e", "#4a5d5a", "#6b5d4f", "#54626b", "#5a6650"]), 0.9);
+  const darkWood = cachedStd(assets, pick(rng, ["#6d543a", "#5d4a36", "#75604a"]), 0.95);
+  const sailMat = pick(rng, ["#d8d2c4", "#c9c2b4", "#b8beb8", "#cfc8b8"]);
+  const algaeMat = cachedStd(assets, pick(rng, ["#2e7d5b", "#3a8f6a", "#257a4a"]), 0.9);
+  const rustMat = cachedStd(assets, "#9a5a3c", 0.9);
+  // 船身＋船頭＋船尾樓＋甲板。
+  group.add(part(assets.box, hullMat, 1.3, 0.36, 0.56, -0.08, 0, 0));
+  const bow = part(assets.cone, hullMat, 0.28, 0.62, 0.28, 0.82, -0.02, 0);
+  bow.rotation.z = -Math.PI / 2;
+  group.add(bow);
+  group.add(part(assets.box, hullMat, 0.38, 0.5, 0.52, -0.66, 0.16, 0));
+  group.add(part(assets.box, darkWood, 1.34, 0.07, 0.6, -0.08, 0.21, 0));
+  group.add(part(assets.box, rustMat, 1.32, 0.09, 0.58, -0.08, -0.1, 0));
+  // 舷窗（暗色，兩側）＋破損木板斜貼船身。
+  for (const side of [-1, 1]) {
+    for (let i = 0; i < 4; i++) {
+      const port = part(assets.sphere, assets.dark, 0.07, 0.07, 0.03, -0.5 + i * 0.34, 0.04, side * 0.285);
+      port.castShadow = false;
+      group.add(port);
+    }
+    const plank = part(assets.box, darkWood, 0.62, 0.09, 0.04, 0.18, -0.06, side * 0.3);
+    plank.rotation.z = side * 0.38;
+    group.add(plank);
+  }
+  // 海藻斑（船身/甲板上的扁綠團）。
+  for (let i = 0; i < 5; i++) {
+    const patch = part(
+      assets.sphere,
+      algaeMat,
+      0.14 + rng() * 0.12,
+      0.06,
+      0.12 + rng() * 0.1,
+      -0.6 + rng() * 1.2,
+      0.16 + rng() * 0.12,
+      (rng() - 0.5) * 0.5,
+    );
+    patch.castShadow = false;
+    group.add(patch);
+  }
+  // 斷桅：下半截歪斜站著、帆桁斜掛，破帆垂掛；上半截倒在甲板。
+  const mast = part(assets.cylinder, darkWood, 0.04, 0.85, 0.04, 0.08, 0.62, 0);
+  mast.rotation.z = 0.34;
+  group.add(mast);
+  const yard = part(assets.cylinder, darkWood, 0.03, 0.85, 0.03, -0.02, 0.92, 0);
+  yard.rotation.x = Math.PI / 2;
+  yard.rotation.z = 0.22;
+  group.add(yard);
+  const tornSail = sailMesh(assets, sailMat, -0.58, 0.72);
+  tornSail.position.set(-0.04, 0.24, 0.02);
+  tornSail.rotation.z = 0.3;
+  group.add(tornSail);
+  const tornFlap = sailMesh(assets, sailMat, 0.34, 0.42);
+  tornFlap.position.set(0.02, 0.5, -0.04);
+  tornFlap.rotation.z = -0.55;
+  group.add(tornFlap);
+  const fallenMast = part(assets.cylinder, darkWood, 0.035, 0.95, 0.035, -0.28, 0.3, 0.14);
+  fallenMast.rotation.z = Math.PI / 2 - 0.18;
+  fallenMast.rotation.y = 0.35;
+  group.add(fallenMast);
+  // 甲板雜物：歪倒的木桶與木箱。
+  const barrel = part(assets.cylinder, darkWood, 0.15, 0.34, 0.15, 0.42, 0.34, -0.14);
+  barrel.rotation.z = 1.25;
+  group.add(barrel);
+  const crate = part(assets.box, darkWood, 0.3, 0.26, 0.3, -0.44, 0.36, 0.1);
+  crate.rotation.z = 0.3;
+  crate.rotation.y = 0.4;
+  group.add(crate);
+  return {
+    group,
+    rotor: null,
+    propeller: null,
+    flame: null,
+    baseTilt: -(0.26 + rng() * 0.18),
+    baseRoll: (rng() - 0.5) * 0.34,
+  };
+}
+
+/** 現成模型船（帆船/漁船/貨櫃船依代號，整體色票微調個體差異）。 */
+function buildModelShip(
+  assets: Assets,
+  models: Map<ModelKey, THREE.Group>,
+  rng: () => number,
+  seed: number,
+): VehicleRig | null {
+  const variant = shipVariantFor(seed);
+  const template = models.get(variant.key);
+  if (!template) return null;
+  const tint = pick(rng, ["#ffffff", "#ffe7d1", "#d8efff", "#ffe0e0", "#e4f5dc"]);
+  const inner = cloneModel(assets, variant.key, template, tint, (mat) => {
+    mat.color.multiply(new THREE.Color(tint));
+  });
+  const group = new THREE.Group();
+  group.add(normalizedModel(inner, variant.targetLength, variant.anchorY));
+  return { group, rotor: null, propeller: null, flame: null };
+}
+
+/**
+ * 現成模型直升機（vinish.dev Helicopter，紅白塗裝）：主/尾旋翼
+ * 是模型獨立節點，tick 直接轉；塗裝紅色依代號微調深淺。
+ */
+function buildModelHeli(
+  assets: Assets,
+  models: Map<ModelKey, THREE.Group>,
+  rng: () => number,
+): VehicleRig | null {
+  const template = models.get("heli");
+  if (!template) return null;
+  const paint = pick(rng, ["#c93a3a", "#d64541", "#b83a48", "#e04a3a", "#c2503c"]);
+  const inner = cloneModel(assets, "heli", template, paint, (mat) => {
+    if (mat.name === "Paint_Red") mat.color.set(paint);
+  });
+  const group = new THREE.Group();
+  group.add(normalizedModel(inner, 2.5, 0.44));
+  return {
+    group,
+    rotor: inner.getObjectByName("Main_Rotor") ?? null,
+    tailRotor: inner.getObjectByName("Tail_Rotor") ?? null,
+    propeller: null,
+    flame: null,
+  };
+}
+
+/**
+ * 現成模型戰鬥機（vinish.dev Jet Fighter，雙垂尾灰色塗裝＋翼尖
+ * 飛彈）：飛行中收起落架（隱藏 Gear/Wheel 節點），尾焰程序化
+ * 閃爍，機身灰依代號微調。
+ */
+function buildModelJet(
+  assets: Assets,
+  models: Map<ModelKey, THREE.Group>,
+  rng: () => number,
+): VehicleRig | null {
+  const template = models.get("jet");
+  if (!template) return null;
+  const paint = pick(rng, ["#8a94a0", "#7d8a99", "#9aa3ad", "#6f7d8c"]);
+  const inner = cloneModel(assets, "jet", template, paint, (mat) => {
+    if (mat.name === "Paint_Grey") mat.color.set(paint);
+  });
+  inner.traverse((obj) => {
+    if (/^(Gear|Wheel)/.test(obj.name)) obj.visible = false;
+  });
+  const group = new THREE.Group();
+  group.add(normalizedModel(inner, 2.6, 0.42));
+  const [flameColor, flameInnerColor] = pick(rng, FLAME_PAIRS);
+  const flame = part(
+    assets.cone,
+    cachedBasic(assets, flameColor, 0.85),
+    0.16,
+    0.62,
+    0.16,
+    -1.55,
+    0,
+    0,
+  ) as THREE.Mesh;
+  flame.rotation.z = Math.PI / 2;
+  flame.castShadow = false;
+  group.add(flame);
+  const innerFlame = part(
+    assets.cone,
+    cachedBasic(assets, flameInnerColor, 0.95),
+    0.09,
+    0.4,
+    0.09,
+    -1.42,
+    0,
+    0,
+  );
+  innerFlame.rotation.z = Math.PI / 2;
+  innerFlame.castShadow = false;
+  group.add(innerFlame);
+  return { group, rotor: null, propeller: null, flame };
+}
+
+/**
+ * 現成模型火箭（vinish.dev Two-Stage Rocket，白身黑環）：原模型
+ * 很瘦長（高寬比約 8.6），等比縮到高 2.9 再把水平放大 1.5 倍
+ * 讓它在場景裡站得住；模型自帶尾焰節點隱藏，改程序化尾焰閃爍。
+ */
+function buildModelRocket(
+  assets: Assets,
+  models: Map<ModelKey, THREE.Group>,
+  rng: () => number,
+): VehicleRig | null {
+  const template = models.get("rocket");
+  if (!template) return null;
+  const tint = pick(rng, ["#ffffff", "#fdf3e3", "#e8ecef", "#fdecea"]);
+  const inner = cloneModel(assets, "rocket", template, tint, (mat) => {
+    mat.color.multiply(new THREE.Color(tint));
+  });
+  inner.traverse((obj) => {
+    if (obj.name.startsWith("Flame")) obj.visible = false;
+  });
+  const box = new THREE.Box3().setFromObject(inner);
+  const size = box.getSize(new THREE.Vector3());
+  const center = box.getCenter(new THREE.Vector3());
+  const targetHeight = 2.9;
+  const s = targetHeight / Math.max(0.001, size.y);
+  inner.scale.set(s * 1.5, s, s * 1.5);
+  inner.position.set(-center.x * s * 1.5, -center.y * s, -center.z * s * 1.5);
+  const group = new THREE.Group();
+  group.add(inner);
+  const [flameOuterColor, flameInnerColor] = pick(rng, FLAME_PAIRS);
+  const flame = part(
+    assets.cone,
+    cachedBasic(assets, flameOuterColor, 0.85),
+    0.26,
+    0.95,
+    0.26,
+    0,
+    -targetHeight / 2 - 0.32,
+    0,
+  ) as THREE.Mesh;
+  flame.rotation.x = Math.PI;
+  flame.castShadow = false;
+  group.add(flame);
+  const innerFlame = part(
+    assets.cone,
+    cachedBasic(assets, flameInnerColor, 0.95),
+    0.15,
+    0.62,
+    0.15,
+    0,
+    -targetHeight / 2 - 0.18,
+    0,
+  );
+  innerFlame.rotation.x = Math.PI;
+  innerFlame.castShadow = false;
+  group.add(innerFlame);
+  return { group, rotor: null, propeller: null, flame };
+}
+
+/**
+ * 現成模型潛水艇（vinish.dev Submarine，柴電潛艦：帆罩、潛望鏡、
+ * 艉舵、七葉螺旋槳）：螺旋槳是模型節點，tick 繞 z 軸轉；艇身
+ * 原本近黑，改深綠家族色（跌的綠）依代號微調，深度越深越暗。
+ */
+function buildModelSub(
+  assets: Assets,
+  models: Map<ModelKey, THREE.Group>,
+  bucket: number,
+  rng: () => number,
+): VehicleRig | null {
+  const template = models.get("sub");
+  if (!template) return null;
+  const hull = pick(
+    rng,
+    SUB_HULLS[bucket] ?? (SUB_HULLS[0] as readonly string[]),
+  );
+  const inner = cloneModel(assets, "sub", template, hull, (mat) => {
+    if (mat.name === "Sub_Black") {
+      mat.color.set(hull);
+      mat.roughness = 0.42;
+      mat.metalness = 0.35;
+    }
+  });
+  const group = new THREE.Group();
+  group.add(normalizedModel(inner, 2.7, 0.28));
+  return {
+    group,
+    rotor: null,
+    propeller: inner.getObjectByName("Propeller") ?? null,
+    propellerAxis: "z",
+    flame: null,
+  };
+}
+
+/**
+ * 現成模型沉船（vinish.dev Ghost Ship：破帆、海藻船身、斷索）：
+ * 歪斜停在跌幅深度，tick 緩慢搖晃；整體色票微調個體差異。
+ */
+function buildModelWreck(
+  assets: Assets,
+  models: Map<ModelKey, THREE.Group>,
+  rng: () => number,
+): VehicleRig | null {
+  const template = models.get("wreck");
+  if (!template) return null;
+  const tint = pick(rng, ["#dfeee2", "#cfe8e4", "#e9e2cf", "#d3e6f2"]);
+  const inner = cloneModel(assets, "wreck", template, tint, (mat) => {
+    mat.color.multiply(new THREE.Color(tint));
+    mat.roughness = Math.max(mat.roughness, 0.8);
+  });
+  const group = new THREE.Group();
+  group.add(normalizedModel(inner, 2.6, 0.35));
+  return {
+    group,
+    rotor: null,
+    propeller: null,
+    flame: null,
+    baseTilt: -(0.16 + rng() * 0.16),
+    baseRoll: (rng() - 0.5) * 0.26,
+  };
+}
 
 function buildVehicle(
   assets: Assets,
+  models: Map<ModelKey, THREE.Group>,
   kind: VehicleKind,
   bucket: number,
   seed: number,
-  industryCode: string | null,
 ): VehicleRig {
   // 同一檔換分級時外觀種子不同（船型與潛水艇配色各自穩定）。
-  const kindSalt = { ship: 11, heli: 23, jet: 37, rocket: 53, sub: 71 }[kind];
+  const kindSalt = { ship: 11, heli: 23, jet: 37, rocket: 53, turtle: 83, sub: 71, wreck: 97 }[kind];
   const rng = rngFor(seed ^ (kindSalt * 2654435761));
-  let rig: VehicleRig;
+  // 優先用現成寫實風模型，模板還沒載入或載入失敗時退回
+  // 程序化載具（海龜退回程序化海龜）。
+  let rig: VehicleRig | null = null;
   switch (kind) {
     case "ship":
-      rig = buildShip(assets, rng);
+      rig = buildModelShip(assets, models, rng, seed) ?? buildShip(assets, rng);
       break;
     case "heli":
-      rig = buildHeli(assets, rng);
+      rig = buildModelHeli(assets, models, rng) ?? buildHeli(assets, rng);
       break;
     case "jet":
-      rig = buildJet(assets, rng);
+      rig = buildModelJet(assets, models, rng) ?? buildJet(assets, rng);
       break;
     case "rocket":
-      rig = buildRocket(assets, rng);
+      rig = buildModelRocket(assets, models, rng) ?? buildRocket(assets, rng);
+      break;
+    case "turtle":
+      rig = buildModelTurtle(assets, models, rng) ?? buildTurtle(assets, rng);
       break;
     case "sub":
-      rig = buildSub(assets, bucket, rng);
+      rig =
+        buildModelSub(assets, models, bucket, rng) ??
+        buildSub(assets, bucket, rng);
+      break;
+    case "wreck":
+      rig = buildModelWreck(assets, models, rng) ?? buildWreck(assets, rng);
       break;
   }
-  // 產業主題配件：大小隨載具縮放（同屬 vehicle group），掛側上方
-  // 不遮名稱標籤；tick 裡緩慢旋轉。
-  const accessory = buildIndustryAccessory(assets, industryCode);
-  const [ax, ay, az] = ACCESSORY_OFFSET[kind];
-  accessory.position.set(ax, ay, az);
-  accessory.scale.setScalar(0.62);
-  rig.group.add(accessory);
-  rig.accessory = accessory;
   return rig;
 }
 
-/** 簡單魚：扁身＋尾鰭（擺動）＋眼睛。面向 +X。 */
+/**
+ * 程序化魚（裝飾模型載入前/失敗時墊底）：扁身＋尾鰭（擺動）＋
+ * 眼睛，深層版帶發光餌。面向 +X。
+ */
 function buildFish(
   assets: Assets,
   color: string,
@@ -1316,27 +1715,32 @@ function buildFish(
   return { group, tail };
 }
 
-/** 小鳥：小身＋兩翼拍動，低空飛。面向 +X。 */
+/**
+ * 程序化小鳥（海鷗模型載入前/失敗時墊底）：小身＋兩翼拍動，
+ * 低空飛。面向 +X。group 是定位 holder，fallback 是墊底本體。
+ */
 function buildBird(assets: Assets): Bird {
   const group = new THREE.Group();
+  const fallback = new THREE.Group();
+  group.add(fallback);
   const mat = new THREE.MeshStandardMaterial({ color: "#4a5d6e", roughness: 0.9 });
   const body = part(assets.sphere, mat, 0.16, 0.09, 0.09, 0, 0, 0);
   body.castShadow = false;
-  group.add(body);
+  fallback.add(body);
   const head = part(assets.sphere, mat, 0.075, 0.075, 0.075, 0.15, 0.04, 0);
   head.castShadow = false;
-  group.add(head);
+  fallback.add(head);
   const beak = part(assets.cone, assets.subAccent, 0.035, 0.1, 0.035, 0.26, 0.03, 0);
   beak.rotation.z = -Math.PI / 2;
   beak.castShadow = false;
-  group.add(beak);
+  fallback.add(beak);
   const makeWing = (side: number) => {
     const wing = new THREE.Group();
     wing.position.set(0, 0.05, side * 0.05);
     const mesh = part(assets.box, mat, 0.22, 0.02, 0.42, -0.02, 0, side * 0.24);
     mesh.castShadow = false;
     wing.add(mesh);
-    group.add(wing);
+    fallback.add(wing);
     return wing;
   };
   return {
@@ -1347,14 +1751,262 @@ function buildBird(assets: Assets): Bird {
     heightFrac: 0.25,
     baseY: 1.1,
     phase: 0,
+    glide: false,
+    fallback,
+    mixer: null,
+    modelInstalled: false,
   };
 }
 
+/** 程序化場景道具（模型載入前/失敗時墊底，尺寸與模型版一致）。 */
+function buildFallbackProp(
+  assets: Assets,
+  kind: DecorProp["kind"],
+): THREE.Group {
+  const group = new THREE.Group();
+  if (kind === "lighthouse") {
+    const radii = [0.44, 0.39, 0.34, 0.3];
+    radii.forEach((r, i) => {
+      group.add(
+        part(
+          assets.cylinder,
+          i % 2 === 0 ? assets.white : assets.red,
+          r,
+          0.9,
+          r,
+          0,
+          0.45 + i * 0.9,
+          0,
+        ),
+      );
+    });
+    group.add(part(assets.sphere, assets.lamp, 0.21, 0.21, 0.21, 0, 3.78, 0));
+    group.add(part(assets.cone, assets.dark, 0.34, 0.36, 0.34, 0, 4.05, 0));
+  } else if (kind === "buoy") {
+    group.add(part(assets.cylinder, assets.red, 0.3, 0.36, 0.3, 0, 0.08, 0));
+    group.add(part(assets.cylinder, assets.metal, 0.035, 0.62, 0.035, 0, 0.55, 0));
+    group.add(part(assets.sphere, assets.red, 0.11, 0.11, 0.11, 0, 0.92, 0));
+  } else if (kind === "planet") {
+    group.add(
+      part(assets.sphere, cachedStd(assets, "#7fb2d9", 0.8), 1.3, 1.3, 1.3, 0, 0, 0),
+    );
+    const ring = part(
+      assets.torus,
+      cachedStd(assets, "#d9c9a8", 0.9),
+      2.05,
+      2.05,
+      0.32,
+      0,
+      0,
+      0,
+    );
+    ring.rotation.x = Math.PI / 2 - 0.32;
+    group.add(ring);
+  } else {
+    group.add(part(assets.box, assets.metal, 0.55, 0.55, 0.8, 0, 0, 0));
+    const panelMat = cachedStd(assets, "#274b73", 0.35, { metalness: 0.4 });
+    for (const side of [-1, 1]) {
+      group.add(part(assets.box, panelMat, 1.05, 0.04, 0.55, side * 0.88, 0, 0));
+    }
+    const dish = part(assets.cone, assets.white, 0.3, 0.22, 0.3, 0, -0.42, 0.2);
+    dish.rotation.x = Math.PI;
+    group.add(dish);
+  }
+  group.traverse((obj) => {
+    if (obj instanceof THREE.Mesh) {
+      obj.castShadow = false;
+      obj.receiveShadow = false;
+    }
+  });
+  return group;
+}
+
+/** 啟動模型自帶動畫片段（相位錯開，reduced-motion 時只擺姿勢）。 */
+function startClip(
+  state: SceneState,
+  key: ModelKey,
+  clipName: string,
+  root: THREE.Group,
+  phase: number,
+  timeScale: number,
+): THREE.AnimationMixer | null {
+  const clips = state.modelAnims.get(key) ?? [];
+  const clip = clips.find((c) => c.name === clipName) ?? clips[0];
+  if (!clip) return null;
+  const mixer = new THREE.AnimationMixer(root);
+  const action = mixer.clipAction(clip);
+  action.time = clip.duration > 0 ? phase % clip.duration : 0;
+  action.timeScale = timeScale;
+  action.play();
+  mixer.update(0);
+  return mixer;
+}
+
+/** 水下裝飾生物模型換裝（換色/尺寸/動畫依種類，移除程序化墊底）。 */
+function installFishModel(state: SceneState, f: Fish): void {
+  if (f.modelInstalled) return;
+  const key = FISH_MODEL[f.kind];
+  const template = state.models.get(key);
+  if (!template) return;
+  const inner = cloneModel(state.assets, key, template, f.tint, (mat) => {
+    if (f.kind === "reef") {
+      // 礁魚體色換成熱帶色票（白帶紋保留），個體不千篇一律。
+      if (mat.name === "Fish_Orange" || mat.name === "Fin_Orange") {
+        mat.color.set(f.tint);
+      }
+    } else if (f.kind === "jelly") {
+      if (mat.name.startsWith("Jelly")) {
+        mat.color.set(f.tint);
+        mat.emissive.set(f.tint).multiplyScalar(0.38);
+      }
+    } else if (f.kind === "whale") {
+      // 遠景剪影：整體壓暗偏藍，不跟載具搶焦點。
+      if (mat.name.startsWith("Whale_")) {
+        mat.color.multiply(new THREE.Color("#7d9db5"));
+      }
+    } else if (f.kind === "seahorse") {
+      if (mat.name === "Seahorse" || mat.name === "Seahorse_Dark") {
+        mat.color.multiply(new THREE.Color(f.tint));
+      }
+    }
+  }, { shadows: false });
+  if (f.kind === "jelly") {
+    // 觸手隔一根隱藏：16 根全畫 draw call 太多，小尺寸看不出差別。
+    inner.traverse((obj) => {
+      const m = /^Tentacle_(\d+)$/.exec(obj.name);
+      if (m && Number(m[1]) % 2 === 1) obj.visible = false;
+    });
+  }
+  if (f.kind === "whale") {
+    const spout = inner.getObjectByName("Spout");
+    if (spout) spout.visible = false;
+  }
+  const wrapper = normalizedDecor(
+    inner,
+    f.size,
+    0.5,
+    f.kind === "jelly" || f.kind === "seahorse" ? "y" : "z",
+    f.kind !== "jelly",
+  );
+  f.group.add(wrapper);
+  f.modelWrapper = wrapper;
+  if (f.kind === "reef") {
+    f.tail = inner.getObjectByName("Tail") ?? f.tail;
+    f.fins = ["Fin_L", "Fin_R"]
+      .map((name) => inner.getObjectByName(name))
+      .filter((n): n is THREE.Object3D => n != null);
+  } else {
+    f.tail = null;
+    f.fins = [];
+  }
+  f.mixer =
+    f.kind === "school"
+      ? startClip(state, key, "Swim", inner, f.phase, 0.85)
+      : f.kind === "jelly"
+        ? startClip(state, key, "Pulse", inner, f.phase, 0.9)
+        : f.kind === "whale"
+          ? startClip(state, key, "Swim", inner, f.phase, 0.65)
+          : f.kind === "seahorse"
+            ? startClip(state, key, "Swim", inner, f.phase, 0.8)
+            : null;
+  if (f.fallback) {
+    f.group.remove(f.fallback);
+    f.fallback = null;
+  }
+  f.modelInstalled = true;
+}
+
+/** 海鷗模型換裝（骨骼蒙皮＋Fly/Glide 片段，移除程序化小鳥）。 */
+function installBirdModel(state: SceneState, b: Bird): void {
+  if (b.modelInstalled) return;
+  const template = state.models.get("gull");
+  if (!template) return;
+  const inner = cloneModel(state.assets, "gull", template, "decor", () => {}, {
+    skinned: true,
+    shadows: false,
+  });
+  const wrapper = normalizedDecor(inner, 0.58, 0.5, "z", true);
+  b.group.add(wrapper);
+  b.group.scale.setScalar(1);
+  b.mixer = startClip(
+    state,
+    "gull",
+    b.glide ? "Glide" : "Fly",
+    inner,
+    b.phase,
+    b.glide ? 1 : 0.92 + (b.phase % 0.2),
+  );
+  b.wingL = null;
+  b.wingR = null;
+  if (b.fallback) {
+    b.group.remove(b.fallback);
+    b.fallback = null;
+  }
+  b.modelInstalled = true;
+}
+
+const PROP_MODEL: Record<DecorProp["kind"], ModelKey> = {
+  lighthouse: "lighthouse",
+  buoy: "buoy",
+  planet: "planet",
+  satellite: "satellite",
+};
+
+/** 場景道具模型換裝（燈塔/浮標/環行星/衛星，移除程序化墊底）。 */
+function installPropModel(state: SceneState, p: DecorProp): void {
+  if (p.modelInstalled) return;
+  const key = PROP_MODEL[p.kind];
+  const template = state.models.get(key);
+  if (!template) return;
+  const inner = cloneModel(state.assets, key, template, "decor", () => {}, {
+    shadows: false,
+  });
+  if (p.kind === "lighthouse" || p.kind === "buoy") {
+    inner.traverse((obj) => {
+      if (obj instanceof THREE.Mesh) obj.receiveShadow = true;
+    });
+  }
+  const wrapper =
+    p.kind === "lighthouse"
+      ? normalizedDecor(inner, 3.6, 0, "y", false)
+      : p.kind === "buoy"
+        ? normalizedDecor(inner, 0.95, 0.14, "y", false)
+        : p.kind === "planet"
+          ? normalizedDecor(inner, 3.9, 0.5, "x", false)
+          : normalizedDecor(inner, 2.3, 0.5, "x", false);
+  if (p.kind === "buoy") wrapper.rotation.y = p.phase;
+  if (p.kind === "planet") wrapper.rotation.x = 0.12;
+  if (p.kind === "satellite") wrapper.rotation.y = -0.5;
+  p.group.add(wrapper);
+  p.mixer =
+    p.kind === "satellite"
+      ? startClip(state, key, "Track", inner, p.phase, 0.6)
+      : null;
+  if (p.fallback) {
+    p.group.remove(p.fallback);
+    p.fallback = null;
+  }
+  p.modelInstalled = true;
+}
+
+/** 某個裝飾模型載入完成後，把對應的裝飾全部換裝。 */
+function installDecorModel(state: SceneState, key: ModelKey): void {
+  for (const f of state.fish) {
+    if (FISH_MODEL[f.kind] === key) installFishModel(state, f);
+  }
+  if (key === "gull") {
+    for (const b of state.birds) installBirdModel(state, b);
+  }
+  for (const p of state.props) {
+    if (PROP_MODEL[p.kind] === key) installPropModel(state, p);
+  }
+}
+
 /**
- * 把動態垂直範圍套用到場景環境：海水深度與漸層、刻度線/尺、魚種
- * 分層、小鳥/雲/星星高度、水下光束都跟著範圍縮放。魚種與星空依
- * 實際漲跌幅決定是否出現（淺跌沒有燈籠魚、低空沒有星星），位置
- * 則在目前可見的水深/天空內按比例分布，不浪費空畫面。
+ * 把動態垂直範圍套用到場景環境：海水深度與漸層、刻度線/尺、生物
+ * 分層、海鷗/雲/星星/道具高度、水下光束都跟著範圍縮放。生物與
+ * 星空依實際漲跌幅決定是否出現（淺跌沒有水母、低空沒有行星），
+ * 位置則在目前可見的水深/天空內按比例分布，不浪費空畫面。
  */
 function applyVerticalRange(
   state: SceneState,
@@ -1437,7 +2089,8 @@ function applyVerticalRange(
     }
   }
 
-  // 魚：位置按目前水深比例，魚種依實際深度出現。
+  // 水下生物：位置按目前水深比例，種類依實際深度出現
+  // （礁魚/海馬淺層、魚群/鯨魚中層、水母深層）。
   for (const f of state.fish) {
     f.baseY = -f.depthFrac * waterDepth;
     f.group.visible =
@@ -1447,10 +2100,28 @@ function applyVerticalRange(
           ? range.bottom <= -3
           : range.bottom <= -6.5;
   }
-  // 小鳥低空、雲中空、星星只在接近太空的高度。
+  // 海鷗低空、雲中空、星星只在接近太空的高度。
   for (const bird of state.birds) {
     bird.baseY = Math.max(0.65, bird.heightFrac * skyH);
     bird.group.visible = range.top >= 0.9;
+  }
+  // 場景道具：浮標永遠在海面兩角；燈塔天空夠高才出現且高度
+  // 跟著天空縮放（全跌日時不戳出畫面）；環行星/衛星只在
+  // 接近太空的高度出現，位置按天空比例。
+  for (const p of state.props) {
+    if (p.kind === "lighthouse") {
+      p.group.visible = range.top >= 1.4;
+      const s = Math.min(0.92, skyH / 9);
+      p.group.scale.setScalar(Math.max(0.45, s));
+    } else if (p.kind === "planet") {
+      p.group.visible = range.top >= 4.5;
+      p.group.position.y = p.heightFrac * skyH;
+    } else if (p.kind === "satellite") {
+      p.group.visible = range.top >= 5.5;
+      p.group.position.y = p.heightFrac * skyH;
+    } else {
+      p.group.visible = true;
+    }
   }
   for (const cloud of state.clouds) {
     cloud.sprite.position.y = cloud.heightFrac * skyH;
@@ -1473,11 +2144,57 @@ function applyVerticalRange(
   }
 }
 
+// 資訊卡左右滑動切換：門檻與滑出時間比照詳情頁名稱列
+// （Detail.tsx 的 SWIPE_THRESHOLD / EXIT_MS）。
+const CARD_SWIPE_THRESHOLD = 60;
+const CARD_EXIT_MS = 150;
+
+/** 資訊卡分時小圖：量測容器寬度讓線圖填滿左欄（手機/桌面皆然）。 */
+function CardSparkline({
+  quote,
+}: {
+  quote: NonNullable<StockRow["quote"]>;
+}) {
+  const ref = useRef<HTMLDivElement | null>(null);
+  const [width, setWidth] = useState(160);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const observer = new ResizeObserver(() => {
+      const w = Math.floor(el.clientWidth);
+      if (w > 40) setWidth(w);
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+  return (
+    <div ref={ref} className="min-w-0 flex-1">
+      <IntradaySparkline
+        intraday={quote.intraday}
+        prevClose={quote.prevClose}
+        change={quote.change}
+        width={width}
+        height={58}
+      />
+      <div className="mt-0.5 text-[11px] text-[var(--dim)]">
+        {quote.intraday.state === "preopen"
+          ? "今日分時 · 未開盤"
+          : quote.intraday.state === "last"
+            ? "最近交易日分時 · 虛線為昨收"
+            : "今日分時 · 虛線為昨收"}
+      </div>
+    </div>
+  );
+}
+
 export function Terrain3D({
   stocks,
+  showPnl,
   onSelect,
 }: {
   stocks: StockRow[];
+  /** 「顯示損益」開關：開啟才在資訊卡顯示持股損益金額。 */
+  showPnl: boolean;
   onSelect: (itemId: number) => void;
 }) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -1487,11 +2204,41 @@ export function Terrain3D({
   // 選取狀態：點載具/潛水艇或下方名稱列選取該股（放大＋光圈＋
   // 資訊列），再點一次已選取的或點資訊列的股票名稱進詳情頁。
   const [selectedId, setSelectedId] = useState<number | null>(null);
+  // 現成模型每載入好一個就 +1，觸發資料同步把程序化載具換成模型。
+  const [modelsTick, setModelsTick] = useState(0);
   const selectedRef = useRef<number | null>(null);
   const hoveredRef = useRef<number | null>(null);
   const pickActionRef = useRef<(id: number) => void>(() => {});
   const chipStripRef = useRef<HTMLDivElement | null>(null);
   const chipRefs = useRef(new Map<number, HTMLButtonElement>());
+  const sectionRef = useRef<HTMLElement | null>(null);
+  // 上一次的選取 id：只在選取真的改變時捲頁面（掛載時不捲）。
+  const prevSelectedForScrollRef = useRef<number | null>(null);
+  // 資訊卡滑動跟隨與過場（比照詳情頁名稱列）：拖曳時卡片跟著
+  // 手指水平移動，放開超過門檻就往滑動方向滑出、換檔後新卡從
+  // 另一側滑入（cardEnterDelta 決定進場方向的 CSS 動畫；點載具/
+  // 名稱列選取時歸 0，維持原本的滑入淡入）。
+  const [cardSlide, setCardSlide] = useState<{ x: number; animate: boolean }>({
+    x: 0,
+    animate: false,
+  });
+  const [cardEnterDelta, setCardEnterDelta] = useState<0 | 1 | -1>(0);
+  const cardTrackRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    direction: "pending" | "horizontal" | "vertical";
+  } | null>(null);
+  const cardExitingRef = useRef(false);
+  const cardExitTimerRef = useRef<number | null>(null);
+  const suppressCardClickRef = useRef(false);
+  useEffect(
+    () => () => {
+      if (cardExitTimerRef.current != null)
+        window.clearTimeout(cardExitTimerRef.current);
+    },
+    [],
+  );
 
   const plots = useMemo<PlotData[]>(
     () =>
@@ -1500,7 +2247,6 @@ export function Terrain3D({
         name: s.name,
         code: s.code,
         changePct: s.quote?.changePct ?? null,
-        industryCode: s.industry.code,
         industryName: s.industry.name,
         weight:
           s.shares != null && s.quote?.price != null ? s.shares * s.quote.price : 0,
@@ -1523,9 +2269,16 @@ export function Terrain3D({
     sortedPlots.find((p) => p.id === selectedId) ?? null;
   const effectiveSelectedId = selectedPlot?.id ?? null;
   selectedRef.current = effectiveSelectedId;
+  // 點選式選取（載具、名稱列、全景）：卡片維持滑入淡入，不帶
+  // 滑動方向；滑動/箭頭切換走 navigateCard。
+  const selectPlot = (id: number | null) => {
+    setCardEnterDelta(0);
+    setCardSlide({ x: 0, animate: false });
+    setSelectedId(id);
+  };
   pickActionRef.current = (id: number) => {
     if (id === effectiveSelectedId) onSelect(id);
-    else setSelectedId(id);
+    else selectPlot(id);
   };
   const stepSelection = (delta: number) => {
     if (sortedPlots.length === 0) return;
@@ -1537,6 +2290,139 @@ export function Terrain3D({
           : sortedPlots[sortedPlots.length - 1]
         : sortedPlots[(idx + delta + sortedPlots.length) % sortedPlots.length];
     if (next) setSelectedId(next.id);
+  };
+  // 資訊卡切換一檔（滑動或上一檔/下一檔箭頭共用）：卡片先往
+  // 切換方向滑出，換檔後新卡從另一側滑入；滑出期間鎖定避免
+  // 連滑把動畫弄亂。鏡頭聚焦與名稱列同步由 selectedId 改變的
+  // 既有效果處理。順序與箭頭相同（市值權重、頭尾循環）。
+  const navigateCard = (delta: 1 | -1) => {
+    if (cardExitingRef.current || sortedPlots.length === 0) return;
+    const reducedMotion = window.matchMedia?.(
+      "(prefers-reduced-motion: reduce)",
+    ).matches;
+    if (reducedMotion) {
+      setCardEnterDelta(0);
+      setCardSlide({ x: 0, animate: false });
+      stepSelection(delta);
+      return;
+    }
+    cardExitingRef.current = true;
+    setCardSlide({
+      x: -delta * Math.min(340, window.innerWidth * 0.65),
+      animate: true,
+    });
+    cardExitTimerRef.current = window.setTimeout(() => {
+      cardExitTimerRef.current = null;
+      cardExitingRef.current = false;
+      setCardEnterDelta(delta);
+      setCardSlide({ x: 0, animate: false });
+      stepSelection(delta);
+    }, CARD_EXIT_MS);
+  };
+  // 資訊卡滑動手勢（比照詳情頁名稱列）：水平位移先過 10px 方向
+  // 鎖定，垂直主導就放行頁面捲動（卡片 touch-pan-y 交給瀏覽
+  // 器）；水平主導才跟隨手指。從按鈕（名稱/箭頭）上開始拖也
+  // 算滑卡片，但確認水平前不 capture，單純點按的 click 照常
+  // 觸發；真的滑了才吞掉放開後補的 click。
+  const handleCardPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (cardExitingRef.current) return;
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    suppressCardClickRef.current = false;
+    cardTrackRef.current = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      direction: "pending",
+    };
+    const target = e.target as Element | null;
+    if (!target?.closest?.("button")) {
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        // 不支援 capture 時拖曳仍可在卡片範圍內運作。
+      }
+    }
+  };
+  const handleCardPointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const track = cardTrackRef.current;
+    if (!track || e.pointerId !== track.pointerId || cardExitingRef.current)
+      return;
+    const dx = e.clientX - track.startX;
+    const dy = e.clientY - track.startY;
+    if (track.direction === "pending") {
+      if (Math.abs(dy) > 10 && Math.abs(dy) >= Math.abs(dx)) {
+        // 垂直捲動優先，本次觸控不再接手。
+        track.direction = "vertical";
+        return;
+      }
+      if (Math.abs(dx) > 10 && Math.abs(dx) > Math.abs(dy)) {
+        track.direction = "horizontal";
+        try {
+          e.currentTarget.setPointerCapture(e.pointerId);
+        } catch {
+          // 同上，capture 失敗不擋滑動判定。
+        }
+      } else {
+        return;
+      }
+    }
+    if (track.direction !== "horizontal") return;
+    setCardSlide({
+      x: Math.max(-180, Math.min(180, dx)),
+      animate: false,
+    });
+  };
+  const finishCardSwipe = (
+    e: ReactPointerEvent<HTMLDivElement>,
+    cancelled: boolean,
+  ) => {
+    const track = cardTrackRef.current;
+    if (!track || e.pointerId !== track.pointerId) return;
+    cardTrackRef.current = null;
+    if (track.direction !== "horizontal") return;
+    // 拖曳放開後瀏覽器補的 click 吞掉，不誤觸名稱/箭頭。
+    suppressCardClickRef.current = true;
+    window.setTimeout(() => {
+      suppressCardClickRef.current = false;
+    }, 400);
+    if (cancelled) {
+      setCardSlide({ x: 0, animate: true });
+      return;
+    }
+    const dx = e.clientX - track.startX;
+    const dy = e.clientY - track.startY;
+    if (Math.abs(dx) >= CARD_SWIPE_THRESHOLD && Math.abs(dx) > Math.abs(dy) * 1.5) {
+      // 左滑（dx<0）下一檔、右滑上一檔。
+      navigateCard(dx < 0 ? 1 : -1);
+    } else {
+      setCardSlide({ x: 0, animate: true });
+    }
+  };
+  // 選取卡與全景提示卡共用的滑動 props（全景時滑動直接選第一/
+  // 最後一檔，與箭頭一致）。
+  const cardSwipeProps = {
+    onPointerDown: handleCardPointerDown,
+    onPointerMove: handleCardPointerMove,
+    onPointerUp: (e: ReactPointerEvent<HTMLDivElement>) =>
+      finishCardSwipe(e, false),
+    onPointerCancel: (e: ReactPointerEvent<HTMLDivElement>) =>
+      finishCardSwipe(e, true),
+    onClickCapture: (e: ReactMouseEvent<HTMLDivElement>) => {
+      if (suppressCardClickRef.current) {
+        e.preventDefault();
+        e.stopPropagation();
+        suppressCardClickRef.current = false;
+      }
+    },
+    style: {
+      transform:
+        cardSlide.x !== 0 ? `translateX(${cardSlide.x}px)` : undefined,
+      opacity:
+        cardSlide.animate && Math.abs(cardSlide.x) > 180 ? 0.25 : undefined,
+      transition: cardSlide.animate
+        ? `transform ${CARD_EXIT_MS + 60}ms ease-out, opacity ${CARD_EXIT_MS + 60}ms ease-out`
+        : undefined,
+    } satisfies CSSProperties,
   };
   // 選中項自動捲入名稱列可視範圍（只捲名稱列本身，不捲頁面）。
   useEffect(() => {
@@ -1551,24 +2437,157 @@ export function Terrain3D({
     strip.scrollTo({ left: Math.max(0, target), behavior: "smooth" });
   }, [effectiveSelectedId]);
 
-  const selectedStatus = (() => {
-    if (!selectedPlot) return "";
-    const kind = kindFor(selectedPlot.changePct);
-    const pct = selectedPlot.changePct;
-    switch (kind) {
-      case "ship":
-        return pct != null && pct >= 0.05
-          ? "船在海面上航行 · 小漲"
-          : "船停在海面上 · 平盤";
-      case "heli":
-        return "直升機低空飛行中";
-      case "jet":
-        return "戰鬥機巡航中";
-      case "rocket":
-        return "火箭升空 · 接近太空";
-      case "sub":
-        return `潛水艇下潛中 · 深度約 ${Math.abs(pct ?? 0).toFixed(1)}%`;
+  // 選取任何一檔（點載具、名稱列、上一檔/下一檔）就把頁面平滑
+  // 捲到名稱 chips 列貼齊 Muse 底欄上方（只留約 8–16px 淨空），
+  // 資訊卡與 chips 列完整露出、不被底欄遮住，下方也不留一大片
+  // 空白（不要捲到頁面最底的 padding）；取消選擇（⤢ 全景）捲回
+  // 頂部看全景。捲動容器是 SDK 的 generated root，往上找第一個
+  // 可捲的祖先，找不到才用 document 本身（與 PullToRefresh 同一套
+  // 找法）。底欄高度取 --bottom-padding / safe-area，手機至少
+  // 84px 保底（與 theme.css .modal-overlay 同一套淨空取法）。
+  useEffect(() => {
+    const prev = prevSelectedForScrollRef.current;
+    prevSelectedForScrollRef.current = effectiveSelectedId;
+    if (prev === effectiveSelectedId) return;
+    const section = sectionRef.current;
+    if (!section) return;
+    const findScroller = (): HTMLElement | null => {
+      let node: HTMLElement | null = section.parentElement;
+      while (node) {
+        const overflowY = window.getComputedStyle(node).overflowY;
+        if (
+          (overflowY === "auto" || overflowY === "scroll") &&
+          node.scrollHeight > node.clientHeight + 1
+        ) {
+          return node;
+        }
+        node = node.parentElement;
+      }
+      return (document.scrollingElement as HTMLElement | null) ?? null;
+    };
+    const behavior: ScrollBehavior = window.matchMedia?.(
+      "(prefers-reduced-motion: reduce)",
+    ).matches
+      ? "auto"
+      : "smooth";
+    if (effectiveSelectedId == null) {
+      findScroller()?.scrollTo({ top: 0, behavior });
+      return;
     }
+    // 捲動目標：chips 列下緣貼齊底欄上方。shrinkDelta 是場景高度
+    // 收縮 transition（300ms）還沒跑完時 chips 還會往上移的量，
+    // 先扣掉預估最終位置，transition 結束後再校正一次。
+    const computeTarget = (shrinkDelta: number) => {
+      const scroller = findScroller();
+      const strip = chipStripRef.current;
+      if (!scroller || !strip) return null;
+      const isPhone = window.innerWidth < 640;
+      const sectionStyle = window.getComputedStyle(section);
+      const varPx = (name: string) =>
+        Number.parseFloat(sectionStyle.getPropertyValue(name)) || 0;
+      const bottomInset = Math.max(
+        isPhone ? 84 : 0,
+        varPx("--bottom-padding"),
+        varPx("--twsa-safe-area-inset-bottom"),
+      );
+      // chips 列本身有 pb-1，視覺間距再加 4px；手機底欄保底
+      // 84px 已略高於實際底欄，這裡只留小間距，合計約 8–16px。
+      const gap = isPhone ? 4 : 8;
+      const viewportBottom =
+        scroller === document.scrollingElement
+          ? window.innerHeight
+          : scroller.getBoundingClientRect().bottom;
+      const desiredBottom = viewportBottom - bottomInset - gap;
+      const chipsBottom = strip.getBoundingClientRect().bottom - shrinkDelta;
+      const maxTop = Math.max(
+        0,
+        scroller.scrollHeight - scroller.clientHeight,
+      );
+      const target = Math.min(
+        maxTop,
+        Math.max(0, scroller.scrollTop + chipsBottom - desiredBottom),
+      );
+      return { scroller, target };
+    };
+    const scrollToChips = (shrinkDelta: number, onlyIfOff: boolean) => {
+      const result = computeTarget(shrinkDelta);
+      if (!result) return;
+      if (onlyIfOff && Math.abs(result.scroller.scrollTop - result.target) <= 4)
+        return;
+      result.scroller.scrollTo({ top: result.target, behavior });
+    };
+    // 第一次選取場景由全景高度收縮（min(62dvh,600px) →
+    // min(44dvh,460px)，與下方場景 style 同一組數字）；切換選取
+    // 時高度不變，不扣。
+    const sceneHeight = containerRef.current?.clientHeight ?? 0;
+    const shrinkDelta =
+      prev == null
+        ? Math.max(
+            0,
+            sceneHeight -
+              Math.max(300, Math.min(window.innerHeight * 0.44, 460)),
+          )
+        : 0;
+    const raf = window.requestAnimationFrame(() =>
+      scrollToChips(shrinkDelta, false),
+    );
+    // transition 結束後校正殘差，確保 chips 列貼齊底欄上方、
+    // 資訊卡完整可見。
+    const settleTimer = window.setTimeout(() => scrollToChips(0, true), 360);
+    return () => {
+      window.cancelAnimationFrame(raf);
+      window.clearTimeout(settleTimer);
+    };
+  }, [effectiveSelectedId]);
+
+  // ---- 底部資訊卡數據（隨報價更新即時重算）----
+  const selectedStock =
+    stocks.find((s) => s.id === effectiveSelectedId) ?? null;
+  const selectedQuote = selectedStock?.quote ?? null;
+  // 近 30 天漲跌%：與排序「近30天」同一算法（近 30 個交易日
+  // 收盤首尾）。
+  const trend30 = (() => {
+    const spark = selectedQuote?.spark ?? [];
+    const first = spark[0];
+    const last = spark[spark.length - 1];
+    if (spark.length < 2 || first == null || last == null || first <= 0)
+      return null;
+    return (last / first - 1) * 100;
+  })();
+  // 對今日組合的影響（百分點）：該檔今日損益金額 ÷ 組合昨收
+  // 總市值 ×100，只顯示百分比、不顯示金額。
+  const contributionPct = (() => {
+    if (
+      !selectedStock ||
+      selectedStock.shares == null ||
+      selectedQuote?.change == null
+    )
+      return null;
+    let totalPrevValue = 0;
+    for (const s of stocks) {
+      if (s.shares == null || !s.quote) continue;
+      totalPrevValue += s.shares * (s.quote.prevClose ?? s.quote.price);
+    }
+    if (totalPrevValue <= 0) return null;
+    return ((selectedStock.shares * selectedQuote.change) / totalPrevValue) * 100;
+  })();
+  // 持股損益金額只在「顯示損益」開啟時計算/顯示。
+  const selectedPnl =
+    showPnl && selectedStock
+      ? computePnl(
+          selectedStock.shares,
+          selectedStock.costPrice,
+          selectedQuote?.price,
+        )
+      : null;
+  // 今日高低點（未開盤時高低是上一盤，不顯示）。只顯示數字，
+  // 不畫區間進度條（2026-12-14 要求拿掉）。
+  const dayRange = (() => {
+    if (!selectedQuote || selectedQuote.intraday.state === "preopen")
+      return null;
+    const { dayHigh, dayLow } = selectedQuote;
+    if (dayHigh == null || dayLow == null) return null;
+    return { high: dayHigh, low: dayLow };
   })();
 
   // ---- 場景建立（掛載一次；離開 3D 模式整體釋放）----
@@ -1593,6 +2612,12 @@ export function Terrain3D({
       container.appendChild(renderer.domElement);
 
       const scene = new THREE.Scene();
+      // 環境反射（IBL）：金屬/玻璃/漆面材質有反射質感，強度壓低
+      // 不搶海空剖面的光影。
+      const pmrem = new THREE.PMREMGenerator(renderer);
+      scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+      scene.environmentIntensity = 0.45;
+      pmrem.dispose();
       const camera = new THREE.PerspectiveCamera(42, 1, 0.1, 180);
       camera.position.set(11, 6, 18);
 
@@ -1736,67 +2761,126 @@ export function Terrain3D({
         rays.push(ray);
       }
 
-      // 魚群：淺層小熱帶魚、中層魚、深海發光燈籠魚，都小小隻點綴就好。
+      // 水下裝飾生物：淺層熱帶礁魚×10（換色）＋海馬×2、中層
+      // 銀色魚群（24 隻繞圈的一個模型）＋遠景鯨魚、深層發光
+      // 水母×4。都小小隻點綴，模型載入前先墊程序化魚。
       const fish: Fish[] = [];
-      const addFish = (
-        color: string,
-        size: number,
-        glow: boolean,
-        layer: Fish["layer"],
-        depthFrac: number,
-        speed: number,
-      ) => {
-        const { group, tail } = buildFish(assets, color, size, glow);
-        const dir = rand() > 0.5 ? 1 : -1;
+      const addFish = (opts: {
+        kind: FishKind;
+        tint: string;
+        /** 程序化墊底魚的尺寸/發光（模型尺寸另計 size）。 */
+        fallbackSize: number;
+        glow: boolean;
+        layer: Fish["layer"];
+        depthFrac: number;
+        speed: number;
+        size: number;
+        x?: number;
+        z?: number;
+        dir?: number;
+      }) => {
+        const fallback = buildFish(
+          assets,
+          opts.tint,
+          opts.fallbackSize,
+          opts.glow,
+        );
+        const group = new THREE.Group();
+        group.add(fallback.group);
+        const dir = opts.dir ?? (rand() > 0.5 ? 1 : -1);
         group.position.set(
-          (rand() - 0.5) * (SITE_W - 2),
-          -depthFrac * WATER_BASE_H,
-          (rand() - 0.5) * (SITE_D - 2.4),
+          opts.x ?? (rand() - 0.5) * (SITE_W - 2),
+          -opts.depthFrac * WATER_BASE_H,
+          opts.z ?? (rand() - 0.5) * (SITE_D - 2.4),
         );
         group.scale.x = dir;
         scene.add(group);
         fish.push({
           group,
-          tail,
+          tail: fallback.tail,
+          fins: [],
+          modelWrapper: null,
           dir,
-          speed,
-          layer,
-          depthFrac,
-          baseY: -depthFrac * WATER_BASE_H,
+          speed: opts.speed,
+          kind: opts.kind,
+          layer: opts.layer,
+          depthFrac: opts.depthFrac,
+          baseY: -opts.depthFrac * WATER_BASE_H,
           phase: rand() * Math.PI * 2,
+          size: opts.size,
+          tint: opts.tint,
+          fallback: fallback.group,
+          mixer: null,
+          modelInstalled: false,
         });
       };
-      const tropical = ["#f59e0b", "#38bdf8", "#fb7185", "#facc15", "#34d399"];
-      for (let i = 0; i < 14; i++) {
-        addFish(
-          tropical[i % tropical.length] ?? "#f59e0b",
-          0.1 + rand() * 0.045,
-          false,
-          "shallow",
-          0.1 + rand() * 0.16,
-          0.55 + rand() * 0.5,
-        );
+      const tropical = ["#f97316", "#38bdf8", "#fb7185", "#facc15", "#34d399"];
+      for (let i = 0; i < 10; i++) {
+        addFish({
+          kind: "reef",
+          tint: tropical[i % tropical.length] ?? "#f97316",
+          fallbackSize: 0.11 + rand() * 0.04,
+          glow: false,
+          layer: "shallow",
+          depthFrac: 0.09 + rand() * 0.17,
+          speed: 0.5 + rand() * 0.45,
+          size: 0.56 + rand() * 0.18,
+        });
       }
-      const midColors = ["#94a3b8", "#5eead4", "#7dd3fc", "#a5b4fc"];
-      for (let i = 0; i < 8; i++) {
-        addFish(
-          midColors[i % midColors.length] ?? "#94a3b8",
-          0.17 + rand() * 0.07,
-          false,
-          "mid",
-          0.4 + rand() * 0.2,
-          0.4 + rand() * 0.35,
-        );
+      for (let i = 0; i < 2; i++) {
+        addFish({
+          kind: "seahorse",
+          tint: i === 0 ? "#ffffff" : "#ffd9a0",
+          fallbackSize: 0.12,
+          glow: false,
+          layer: "shallow",
+          depthFrac: 0.16 + rand() * 0.1,
+          speed: 0.14 + rand() * 0.08,
+          size: 0.68 + rand() * 0.14,
+          z: i === 0 ? 3.6 : -3.8,
+        });
       }
-      for (let i = 0; i < 5; i++) {
-        addFish(
-          "#1e3a4c",
-          0.19 + rand() * 0.07,
-          true,
-          "deep",
-          0.76 + rand() * 0.16,
-          0.26 + rand() * 0.2,
-        );
+      // 中層魚群：整個魚群緩慢橫移，內部 24 隻自己繞圈擺尾。
+      addFish({
+        kind: "school",
+        tint: "#94a3b8",
+        fallbackSize: 0.2,
+        glow: false,
+        layer: "mid",
+        depthFrac: 0.44,
+        speed: 0.22,
+        size: 2.6,
+        x: -3.5,
+        z: -2.6,
+        dir: 1,
+      });
+      // 遠景鯨魚：在水體後方（z=-10.8）緩緩游過，半透明海水
+      // 會把它壓暗成剪影，不搶載具焦點。
+      addFish({
+        kind: "whale",
+        tint: "#5b7a94",
+        fallbackSize: 0.55,
+        glow: false,
+        layer: "mid",
+        depthFrac: 0.58,
+        speed: 0.34,
+        size: 5.8,
+        x: 6,
+        z: -10.8,
+        dir: -1,
+      });
+      const jellyTints = ["#f472b6", "#a78bfa", "#67e8f9", "#93c5fd"];
+      for (let i = 0; i < 4; i++) {
+        addFish({
+          kind: "jelly",
+          tint: jellyTints[i % jellyTints.length] ?? "#f472b6",
+          fallbackSize: 0.2 + rand() * 0.06,
+          glow: true,
+          layer: "deep",
+          depthFrac: 0.74 + rand() * 0.18,
+          speed: 0.1 + rand() * 0.08,
+          size: 1.15 + rand() * 0.35,
+        });
       }
 
       // 星星：只在高空（火箭高度附近）出現。
@@ -1853,14 +2937,16 @@ export function Terrain3D({
         clouds.push({ sprite: cloud, heightFrac: 0.34 + rand() * 0.28 });
       }
 
-      // 小鳥：少量、低空飛翔（高空/太空層沒有鳥）。
+      // 海鷗：少量、低空飛翔（高空/太空層沒有鳥），兩隻滑翔、
+      // 兩隻拍翼，模型載入前墊程序化小鳥。
       const birds: Bird[] = [];
-      for (let i = 0; i < 5; i++) {
+      for (let i = 0; i < 4; i++) {
         const bird = buildBird(assets);
         bird.heightFrac = 0.16 + rand() * 0.22;
         bird.baseY = 1.8 + rand() * 2.2;
         bird.speed = 0.7 + rand() * 0.45;
         bird.phase = rand() * Math.PI * 2;
+        bird.glide = i % 2 === 1;
         bird.group.scale.setScalar(0.78);
         bird.group.position.set(
           (rand() - 0.5) * 24,
@@ -1870,6 +2956,38 @@ export function Terrain3D({
         scene.add(bird.group);
         birds.push(bird);
       }
+
+      // 場景道具：燈塔（左後遠景）、航道浮標（海面前兩角）、
+      // 環行星（右後高空）、衛星（高空橫越）。模型載入前墊
+      // 程序化版本，出現時機/高度由 applyVerticalRange 管。
+      const props: DecorProp[] = [];
+      const addProp = (
+        kind: DecorProp["kind"],
+        x: number,
+        y: number,
+        z: number,
+        heightFrac: number,
+      ) => {
+        const group = new THREE.Group();
+        const fallback = buildFallbackProp(assets, kind);
+        group.add(fallback);
+        group.position.set(x, y, z);
+        scene.add(group);
+        props.push({
+          group,
+          kind,
+          phase: rand() * Math.PI * 2,
+          heightFrac,
+          fallback,
+          mixer: null,
+          modelInstalled: false,
+        });
+      };
+      addProp("lighthouse", -12.6, -0.12, -5.6, 0);
+      addProp("buoy", 8.75, 0, 5.15, 0);
+      addProp("buoy", -8.75, 0, 5.15, 0);
+      addProp("planet", 5.8, 10, -11, 0.8);
+      addProp("satellite", -9, 9, -9.5, 0.78);
 
       state = {
         renderer,
@@ -1887,11 +3005,14 @@ export function Terrain3D({
         clouds,
         fish,
         birds,
+        props,
         stars,
         starHeightFracs,
         range: rangeRef.current,
         rangeTarget: rangeRef.current,
         plots: new Map(),
+        models: new Map(),
+        modelAnims: new Map(),
         camAnim: null,
         homeDist: 42,
         dark: false,
@@ -1899,7 +3020,32 @@ export function Terrain3D({
         raf: 0,
       };
       sceneRef.current = state;
-      // 初始動態範圍套用到環境（海水深度、刻度、魚/鳥/星空位置）。
+      // 現成寫實風模型非同步載入（載具 9 檔約 1.9MB＋裝飾
+      // 10 檔約 0.8MB，meshopt 壓縮）：載入前載具/裝飾先用
+      // 程序化版本顯示，每載好一個就換裝（載具走 modelsTick
+      // 同步、裝飾直接 installDecorModel）；載入失敗就一直用
+      // 程序化版本，不白屏、不擋場景。
+      const modelLoader = new GLTFLoader();
+      modelLoader.setMeshoptDecoder(MeshoptDecoder);
+      for (const [key, url] of Object.entries(MODEL_URLS) as [
+        ModelKey,
+        string,
+      ][]) {
+        modelLoader.load(
+          url,
+          (gltf) => {
+            state.models.set(key, gltf.scene);
+            state.modelAnims.set(key, gltf.animations);
+            installDecorModel(state, key);
+            setModelsTick((t) => t + 1);
+          },
+          undefined,
+          () => {
+            // 載入失敗：保留程序化載具/裝飾即可。
+          },
+        );
+      }
+      // 初始動態範圍套用到環境（海水深度、刻度、生物/海鷗/道具位置）。
       applyVerticalRange(state, rangeRef.current, dark);
 
       let framed = false;
@@ -2087,8 +3233,14 @@ export function Terrain3D({
             (targetScale - node.curScale) * (1 - Math.exp(-dt * 10));
           const bob = state.reducedMotion
             ? 0
-            : Math.sin(t * 1.5 + node.phase) *
-              (node.kind === "ship" ? 0.055 : node.kind === "sub" ? 0.035 : 0.045);
+            : node.kind === "wreck"
+              ? Math.sin(t * 0.6 + node.phase) * 0.08
+              : Math.sin(t * (node.kind === "turtle" ? 0.9 : 1.5) + node.phase) *
+                (node.kind === "ship" || node.kind === "turtle"
+                  ? 0.055
+                  : node.kind === "sub"
+                    ? 0.035
+                    : 0.045);
           const vehicleY = node.curY + bob;
           // 跨分級變換：舊載具縮小退場、新載具放大登場（約 0.55 秒，
           // 不閃爍）；兩者都在目前高度位置，升降動畫不中斷。
@@ -2121,28 +3273,57 @@ export function Terrain3D({
                   ? Math.max(0.05, easeOutBack(node.transitionT))
                   : 1),
             );
-            // 各載具動畫：船搖晃、旋翼、尾焰閃爍、螺旋槳。
+            // 各載具動畫：船搖晃、旋翼、尾焰閃爍、螺旋槳、海龜
+            // 鰭狀肢划水/緩慢漂游、沉船緩慢搖晃下沉感。
             if (!state.reducedMotion) {
               if (node.kind === "ship") {
                 v.group.rotation.z = Math.sin(t * 1.3 + node.phase) * 0.045;
                 v.group.rotation.x = Math.cos(t * 1.1 + node.phase) * 0.03;
               } else if (node.kind === "jet") {
                 v.group.rotation.z = Math.sin(t * 0.9 + node.phase) * 0.06;
+                v.group.rotation.x = 0;
+              } else if (node.kind === "turtle") {
+                // 緩慢漂游：身體微傾（頭略朝下）＋上下起伏，
+                // 前鰭一起上下划、後鰭反相小幅擺，頭輕點。
+                v.group.rotation.z =
+                  -0.04 + Math.sin(t * 0.9 + node.phase) * 0.045;
+                v.group.rotation.x = Math.cos(t * 0.7 + node.phase) * 0.04;
+                const flap = Math.sin(t * 2.1 + node.phase);
+                v.flippers?.forEach((f) => {
+                  f.node.rotation[f.axis] =
+                    f.sign * (f.hind ? -flap * 0.28 : flap * 0.42);
+                });
+                if (v.head) {
+                  v.head.rotation[v.headAxis ?? "x"] =
+                    Math.sin(t * 2.1 + node.phase + 0.6) * 0.08;
+                }
+              } else if (node.kind === "wreck") {
+                v.group.rotation.z =
+                  (v.baseTilt ?? -0.32) + Math.sin(t * 0.55 + node.phase) * 0.05;
+                v.group.rotation.x =
+                  (v.baseRoll ?? 0) + Math.cos(t * 0.45 + node.phase) * 0.035;
               } else {
                 v.group.rotation.z = 0;
                 v.group.rotation.x = 0;
               }
-              // 產業配件緩慢旋轉，各角度都看得出形狀。
-              if (v.accessory) v.accessory.rotation.y += dt * 0.9;
               if (v.rotor) v.rotor.rotation.y += dt * (50 + (node.phase % 1) * 16);
-              if (v.propeller) v.propeller.rotation.x += dt * (22 + (node.phase % 1) * 12);
+              if (v.tailRotor) v.tailRotor.rotation.x += dt * 70;
+              if (v.propeller) {
+                const spin = dt * (22 + (node.phase % 1) * 12);
+                if (v.propellerAxis === "z") v.propeller.rotation.z += spin;
+                else v.propeller.rotation.x += spin;
+              }
               if (v.flame) {
                 const flicker = 0.88 + Math.sin(t * 26 + node.phase) * 0.16;
                 v.flame.scale.y = (node.kind === "rocket" ? 0.95 : 0.62) * flicker;
               }
+            } else if (node.kind === "wreck") {
+              // 減少動態時沉船保持歪斜靜止姿態。
+              v.group.rotation.z = v.baseTilt ?? -0.32;
+              v.group.rotation.x = v.baseRoll ?? 0;
             }
           }
-          // 潛水艇氣泡緩緩上升。
+          // 潛水艇氣泡緩緩上升（海龜不冒泡）。
           node.bubbles.forEach((bubble, i) => {
             bubble.visible = node.kind === "sub";
             if (!bubble.visible) return;
@@ -2178,24 +3359,90 @@ export function Terrain3D({
           leaderPos.needsUpdate = true;
         }
         if (!state.reducedMotion) {
-          // 魚群游動：水平巡游、尾鰭擺動、到邊界折返。
+          // 水下生物：礁魚巡游擺尾折返、海馬緩漂、魚群整群
+          // 橫移折返（內部繞圈靠動畫）、鯨魚在遠景游過畫面
+          // 再從另一側回來、水母脈動漂移。模型自帶動畫的
+          // 種類在這裡推進 mixer（reduced-motion 時整段不跑，
+          // 停在換裝時擺好的姿勢）。
           for (const f of state.fish) {
-            f.group.position.x += f.dir * f.speed * dt;
-            if (f.group.position.x > SITE_W / 2 - 0.5) f.dir = -1;
-            if (f.group.position.x < -SITE_W / 2 + 0.5) f.dir = 1;
-            f.group.scale.x = f.dir;
-            f.group.position.y = f.baseY + Math.sin(t * 1.3 + f.phase) * 0.09;
-            f.tail.rotation.y = Math.sin(t * 6.5 + f.phase) * 0.55;
+            f.mixer?.update(dt);
+            if (f.kind === "whale") {
+              f.group.position.x += f.dir * f.speed * dt;
+              if (f.group.position.x > 17) f.group.position.x = -17;
+              if (f.group.position.x < -17) f.group.position.x = 17;
+              f.group.scale.x = f.dir;
+              f.group.position.y =
+                f.baseY + Math.sin(t * 0.35 + f.phase) * 0.22;
+            } else if (f.kind === "jelly") {
+              f.group.position.x += f.dir * f.speed * dt;
+              if (f.group.position.x > SITE_W / 2 - 0.7) f.dir = -1;
+              if (f.group.position.x < -SITE_W / 2 + 0.7) f.dir = 1;
+              f.group.scale.x = 1;
+              f.group.position.y =
+                f.baseY + Math.sin(t * 0.8 + f.phase) * 0.16;
+              f.group.rotation.y = Math.sin(t * 0.3 + f.phase) * 0.4;
+              if (!f.modelInstalled && f.tail) {
+                f.tail.rotation.y = Math.sin(t * 3 + f.phase) * 0.3;
+              }
+            } else {
+              // reef / seahorse / school：水平巡游、到邊界折返。
+              const bound =
+                f.kind === "school" ? SITE_W / 2 - 1.8 : SITE_W / 2 - 0.5;
+              f.group.position.x += f.dir * f.speed * dt;
+              if (f.group.position.x > bound) f.dir = -1;
+              if (f.group.position.x < -bound) f.dir = 1;
+              f.group.scale.x = f.dir;
+              f.group.position.y =
+                f.baseY +
+                Math.sin(t * (f.kind === "seahorse" ? 0.9 : 1.3) + f.phase) *
+                  (f.kind === "school" ? 0.14 : 0.09);
+              if (f.kind === "reef") {
+                if (f.tail) {
+                  f.tail.rotation.y = Math.sin(t * 7 + f.phase) * 0.55;
+                }
+                f.fins.forEach((fin, i) => {
+                  fin.rotation.z =
+                    Math.sin(t * 7 + f.phase + (i === 0 ? 0 : Math.PI)) * 0.35;
+                });
+                if (f.modelWrapper) {
+                  f.modelWrapper.rotation.y =
+                    Math.PI / 2 + Math.sin(t * 7 + f.phase - 0.6) * 0.13;
+                }
+              } else if (!f.modelInstalled && f.tail) {
+                f.tail.rotation.y = Math.sin(t * 5 + f.phase) * 0.45;
+              }
+            }
           }
-          // 小鳥低空飛翔、拍翼，飛出畫面從另一側回來。
+          // 海鷗低空飛翔（Fly 拍翼/Glide 滑翔，墊底小鳥拍翼），
+          // 飛出畫面從另一側回來，身體輕微傾斜。
           for (const bird of state.birds) {
+            bird.mixer?.update(dt);
             bird.group.position.x += bird.speed * dt;
             if (bird.group.position.x > 15) bird.group.position.x = -15;
             bird.group.position.y =
               bird.baseY + Math.sin(t * 2.1 + bird.phase) * 0.12;
-            const flap = Math.sin(t * 9 + bird.phase) * 0.6;
-            bird.wingL.rotation.x = flap;
-            bird.wingR.rotation.x = -flap;
+            bird.group.rotation.x = Math.sin(t * 0.9 + bird.phase) * 0.08;
+            if (bird.wingL && bird.wingR) {
+              const flap = Math.sin(t * 9 + bird.phase) * 0.6;
+              bird.wingL.rotation.x = flap;
+              bird.wingR.rotation.x = -flap;
+            }
+          }
+          // 場景道具：浮標隨浪起伏傾斜、環行星緩慢自轉、
+          // 衛星高空橫越（Track 動畫推進）。
+          for (const p of state.props) {
+            p.mixer?.update(dt);
+            if (p.kind === "buoy") {
+              p.group.position.y = Math.sin(t * 1.6 + p.phase) * 0.07;
+              p.group.rotation.x = Math.sin(t * 1.3 + p.phase) * 0.07;
+              p.group.rotation.z = Math.cos(t * 1.1 + p.phase) * 0.07;
+            } else if (p.kind === "planet") {
+              p.group.rotation.y += dt * 0.05;
+            } else if (p.kind === "satellite") {
+              p.group.position.x += dt * 0.55;
+              if (p.group.position.x > 17) p.group.position.x = -17;
+              p.group.rotation.z = Math.sin(t * 0.4 + p.phase) * 0.06;
+            }
           }
           for (const cloud of state.clouds) {
             cloud.sprite.position.x += dt * 0.21;
@@ -2270,6 +3517,7 @@ export function Terrain3D({
             obj.material.dispose();
           }
         });
+        scene.environment?.dispose();
         renderer.dispose();
         renderer.domElement.remove();
         if (sceneRef.current === state) sceneRef.current = null;
@@ -2326,12 +3574,12 @@ export function Terrain3D({
       seen.add(item.id);
       const pos = positions[index] ?? { x: 0, z: 0 };
       const ratio = maxWeight > 0 ? item.weight / maxWeight : 0;
-      // 載具大小隨市值權重：權重最大者最大。
+      // 載具大小隨市值權重：權重越大越大。
       const scaleBase = 0.72 + 0.62 * Math.sqrt(ratio);
       const kind = kindFor(item.changePct);
       const pct = Math.abs(item.changePct ?? 0);
-      // 潛水艇艇身顏色依深度分級。
-      const bucket = pct >= 6 ? 2 : pct >= 2.5 ? 1 : 0;
+      // 潛水艇艇身顏色依水下分級（中跌用中層綠）。
+      const bucket = pct >= 5 ? 2 : pct >= 2 ? 1 : 0;
 
       let node = state.plots.get(item.id);
       if (!node) {
@@ -2436,10 +3684,11 @@ export function Terrain3D({
       const labelW = n > 16 ? 1.2 : 1.5;
       node.sprite.scale.set(labelW, labelW * (120 / 288), 1);
 
-      // 載具跨分級（船/直升機/戰鬥機/火箭/潛水艇）時縮放變換：
+      // 載具跨分級（船/直升機/戰鬥機/火箭/海龜/潛水艇/沉船）時縮放變換：
       // 舊載具縮小退場、新載具放大登場；同級只換深度色級則直接
       // 重建換色。共用幾何/材質，移除舊載具不需逐一 dispose。
-      const vehicleKey = `${kind}:${bucket}:${hashCode(item.code)}:${item.industryCode ?? "none"}`;
+      const seed = hashCode(item.code);
+      const vehicleKey = `${kind}:${bucket}:${seed}:${modelReadyFor(kind, seed, state.models) ? "m" : "p"}`;
       if (node.vehicleKey !== vehicleKey) {
         const kindChanged = node.vehicle != null && node.kind !== kind;
         if (kindChanged && !state.reducedMotion && node.vehicle) {
@@ -2449,13 +3698,7 @@ export function Terrain3D({
         } else if (node.vehicle) {
           node.group.remove(node.vehicle.group);
         }
-        const vehicle = buildVehicle(
-          assets,
-          kind,
-          bucket,
-          hashCode(item.code),
-          item.industryCode,
-        );
+        const vehicle = buildVehicle(assets, state.models, kind, bucket, seed);
         node.group.add(vehicle.group);
         node.vehicle = vehicle;
         node.vehicleKey = vehicleKey;
@@ -2498,7 +3741,7 @@ export function Terrain3D({
         };
       }
     }
-  }, [plots, dark, range]);
+  }, [plots, dark, range, modelsTick]);
 
   // 選股後鏡頭平滑拉近聚焦該檔（保持目前方向、距離適中看得到
   // 載具與標籤，仍可拖曳旋轉）；取消選擇平滑拉回全景視角。
@@ -2563,8 +3806,9 @@ export function Terrain3D({
 
   return (
     <section
+      ref={sectionRef}
       aria-label="3D 持股全景"
-      className="mt-3 select-none [-webkit-touch-callout:none] [&_*]:select-none [&_*]:[-webkit-touch-callout:none]"
+      className="mt-3 select-none overflow-x-clip [-webkit-touch-callout:none] [&_*]:select-none [&_*]:[-webkit-touch-callout:none]"
       onContextMenu={(e) => e.preventDefault()}
       onDragStart={(e) => e.preventDefault()}
     >
@@ -2573,11 +3817,13 @@ export function Terrain3D({
         ref={containerRef}
         data-no-pull-refresh
         role="img"
-        aria-label={`3D 海空剖面：${plots.length} 檔持股，海平面以下下跌的股票是潛水艇、跌越多潛越深，海水越深顏色越深，有不同深度的魚；海面以上依漲幅分級，船、直升機、戰鬥機、火箭，越高越接近太空。高度與深度代表今日漲跌幅，每艘載具旁有依證交所產業分類的主題配件（半導體晶片、航運錨、金融金幣等）。拖曳旋轉、雙指縮放，點載具或潛水艇選取，再點一次查看詳情。`}
-        className="w-full touch-none overflow-hidden rounded-xl border border-[var(--border)]"
+        aria-label={`3D 海空剖面：${plots.length} 檔持股，海平面以下依跌幅分級，小跌是海龜、中跌是潛水艇、大跌是沉船，跌越多潛越深，海水越深顏色越深，有礁魚、魚群、水母與遠景鯨魚；海面有浮標與燈塔，海面以上依漲幅分級，船、直升機、戰鬥機、火箭，低空有海鷗，越高越接近太空。高度與深度代表今日漲跌幅。拖曳旋轉、雙指縮放，點載具或水下物件選取，再點一次查看詳情。`}
+        className="w-full touch-none overflow-hidden rounded-xl border border-[var(--border)] transition-[height] duration-300 ease-out"
         style={{
-          height: "min(62dvh, 600px)",
-          minHeight: 380,
+          // 選股時場景收一點高度，底部資訊卡與載具同時入鏡、
+          // 卡片不擋場景；取消選擇平滑回復全景高度。
+          height: selectedPlot ? "min(44dvh, 460px)" : "min(62dvh, 600px)",
+          minHeight: selectedPlot ? 300 : 380,
           background,
         }}
       >
@@ -2591,69 +3837,170 @@ export function Terrain3D({
         <button
           type="button"
           aria-label="取消選擇，拉回全景視角"
-          onClick={() => setSelectedId(null)}
+          onClick={() => selectPlot(null)}
           className="absolute right-3 top-3 flex min-h-9 items-center gap-1 rounded-full border border-white/40 bg-black/45 px-3 text-sm font-medium text-white backdrop-blur-sm"
         >
           <span aria-hidden="true">⤢</span> 全景
         </button>
       )}
+      {/* CC BY 4.0 署名：載具模型作者 vinish.dev（有換色/減面修改）。 */}
+      <a
+        href="https://vinish.dev/free-3d-models/"
+        target="_blank"
+        rel="noreferrer"
+        className="absolute bottom-1.5 left-2 text-[10px] leading-none text-white/70 [text-shadow:0_1px_2px_rgba(0,0,0,0.55)]"
+      >
+        模型：vinish.dev · CC BY 4.0
+      </a>
       </div>
       {selectedPlot ? (
         <div
+          key={selectedPlot.id}
           aria-live="polite"
-          className="mt-2 flex items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2"
+          {...cardSwipeProps}
+          className={`${
+            cardEnterDelta === 1
+              ? "terrain-card-in-from-right"
+              : cardEnterDelta === -1
+                ? "terrain-card-in-from-left"
+                : "terrain-card-in"
+          } mt-2 touch-pan-y rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5`}
         >
-          <button
-            type="button"
-            aria-label="上一檔"
-            onClick={() => stepSelection(-1)}
-            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-[var(--border)] text-lg text-[var(--dim)]"
-          >
-            ‹
-          </button>
-          <div className="min-w-0 flex-1 text-center">
+          <div className="flex items-start gap-1.5">
             <button
               type="button"
-              onClick={() => onSelect(selectedPlot.id)}
-              aria-label={`查看 ${selectedPlot.name} ${selectedPlot.code} 詳情`}
-              className="cursor-pointer px-1 py-0.5 text-base font-semibold underline decoration-[var(--accent)] decoration-2 underline-offset-4"
+              aria-label="上一檔"
+              onClick={() => navigateCard(-1)}
+              className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-[var(--border)] text-lg text-[var(--dim)]"
             >
-              {selectedPlot.name}
-            </button>{" "}
-            <span className="font-mono text-sm text-[var(--dim)]">
-              {selectedPlot.code}
-            </span>{" "}
-            <span
-              className={`font-mono text-base font-semibold ${trendClass(selectedPlot.changePct)}`}
-            >
-              {selectedPlot.changePct == null
-                ? "—"
-                : fmtPct(selectedPlot.changePct)}
-            </span>
-            <div className="text-xs text-[var(--dim)]">
-              {selectedPlot.industryName ?? "產業分類未知"} · {selectedStatus} ·{" "}
-              {sortedPlots.findIndex((p) => p.id === selectedPlot.id) + 1}/
-              {sortedPlots.length}
+              ‹
+            </button>
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-baseline gap-x-1.5">
+                <button
+                  type="button"
+                  onClick={() => onSelect(selectedPlot.id)}
+                  aria-label={`查看 ${selectedPlot.name} ${selectedPlot.code} 詳情`}
+                  className="cursor-pointer py-0.5 text-base font-semibold underline decoration-[var(--accent)] decoration-2 underline-offset-4"
+                >
+                  {selectedPlot.name}
+                </button>
+                <span className="font-mono text-sm text-[var(--dim)]">
+                  {selectedPlot.code}
+                </span>
+                <span className="text-xs text-[var(--dim)]">
+                  {selectedPlot.industryName ?? "產業分類未知"}
+                </span>
+              </div>
+              <div className="text-xs text-[var(--dim)]">
+                {sortedPlots.findIndex((p) => p.id === selectedPlot.id) + 1}/
+                {sortedPlots.length}
+              </div>
             </div>
+            <div className="shrink-0 text-right">
+              <div
+                className={`whitespace-nowrap font-mono text-xl font-bold leading-tight ${trendClass(selectedQuote?.change)}`}
+              >
+                {selectedQuote && selectedStock
+                  ? fmtQuotePrice(selectedQuote.price, selectedStock.instrumentType)
+                  : "—"}
+                {selectedStock && (
+                  <span className="ml-1 align-middle text-[10px] font-normal text-[var(--dim)]">
+                    {unitLabel(selectedStock.currency, selectedStock.instrumentType)}
+                  </span>
+                )}
+              </div>
+              <div
+                className={`whitespace-nowrap font-mono text-sm ${trendClass(selectedQuote?.change)}`}
+              >
+                {selectedQuote && selectedStock
+                  ? `${fmtQuoteChange(selectedQuote.change, selectedStock.instrumentType)} (${fmtPct(selectedQuote.changePct)})`
+                  : "尚無報價"}
+              </div>
+            </div>
+            <button
+              type="button"
+              aria-label="下一檔"
+              onClick={() => navigateCard(1)}
+              className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-[var(--border)] text-lg text-[var(--dim)]"
+            >
+              ›
+            </button>
           </div>
-          <button
-            type="button"
-            aria-label="下一檔"
-            onClick={() => stepSelection(1)}
-            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-[var(--border)] text-lg text-[var(--dim)]"
-          >
-            ›
-          </button>
+
+          {selectedQuote && (
+            <div className="mt-2 flex gap-3">
+              <CardSparkline quote={selectedQuote} />
+              <div className="w-[142px] shrink-0 space-y-1 text-xs">
+                {dayRange ? (
+                  <>
+                    <div className="flex justify-between">
+                      <span className="text-[var(--dim)]">今日高</span>
+                      <span className="font-mono font-medium">
+                        {fmtPrice(dayRange.high)}
+                      </span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-[var(--dim)]">今日低</span>
+                      <span className="font-mono font-medium">
+                        {fmtPrice(dayRange.low)}
+                      </span>
+                    </div>
+                  </>
+                ) : (
+                  <div className="text-[var(--dim)]">
+                    {selectedQuote.intraday.state === "preopen"
+                      ? "未開盤，尚無今日高低"
+                      : "今日高低 —"}
+                  </div>
+                )}
+                <div className="flex justify-between">
+                  <span className="text-[var(--dim)]">近 30 天</span>
+                  <span className={`font-mono font-medium ${trendClass(trend30)}`}>
+                    {fmtPct(trend30)}
+                  </span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-[var(--dim)]">對今日組合</span>
+                  <span
+                    className={`font-mono font-medium ${trendClass(contributionPct)}`}
+                  >
+                    {contributionPct == null
+                      ? "—"
+                      : `${contributionPct > 0 ? "+" : ""}${contributionPct.toFixed(2)}%`}
+                  </span>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {selectedPnl && selectedStock && (
+            <div className="mt-2.5 flex flex-wrap gap-x-3 gap-y-0.5 border-t border-[var(--border)] pt-2 font-mono text-xs text-[var(--dim)]">
+              <span>
+                持股 <span className="text-[var(--text)]">{fmtInt(selectedStock.shares)}</span>
+              </span>
+              <span>
+                成本 <span className="text-[var(--text)]">{fmtPrice(selectedStock.costPrice)}</span>
+              </span>
+              <span>
+                市值 <span className="text-[var(--text)]">{fmtInt(selectedPnl.marketValue)}</span>
+              </span>
+              <span className={trendClass(selectedPnl.pnl)}>
+                損益 {fmtSignedInt(selectedPnl.pnl)}（{fmtPct(selectedPnl.pnlPct)}）
+              </span>
+            </div>
+          )}
         </div>
       ) : (
         <div
           aria-live="polite"
-          className="mt-2 flex items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2"
+          {...cardSwipeProps}
+          className="mt-2 flex touch-pan-y items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2"
         >
           <button
             type="button"
             aria-label="上一檔"
-            onClick={() => stepSelection(-1)}
+            onClick={() => navigateCard(-1)}
             className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-[var(--border)] text-lg text-[var(--dim)]"
           >
             ‹
@@ -2661,13 +4008,13 @@ export function Terrain3D({
           <div className="min-w-0 flex-1 text-center">
             <div className="text-base font-semibold">全景視角</div>
             <div className="text-xs text-[var(--dim)]">
-              點載具、潛水艇或下方名稱選一檔，鏡頭會拉近聚焦
+              點載具、水下物件或下方名稱選一檔，鏡頭會拉近聚焦
             </div>
           </div>
           <button
             type="button"
             aria-label="下一檔"
-            onClick={() => stepSelection(1)}
+            onClick={() => navigateCard(1)}
             className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-[var(--border)] text-lg text-[var(--dim)]"
           >
             ›

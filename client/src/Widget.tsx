@@ -2,7 +2,7 @@
 // 價格都不出現），與 app 內「顯示損益」開關完全脫鉤。桌面 widget 是
 // 快照、點按只會開啟 Muse，所以版面上不放任何按鈕。
 // 大型：全持股海空剖面（SVG 靜態繪製，依今日漲跌幅由大到小排成
-// 剖面層：下跌是潛水艇、跌越多潛越深，海水越深顏色越深，有不同
+// 剖面層：下跌依跌幅分海龜/潛水艇/沉船、跌越多潛越深，海水越深顏色越深，有不同
 // 深度的魚；上漲依漲幅分級船/直升機/戰鬥機/火箭，越高越接近
 // 太空；高度/深度由漲跌幅決定、±10% 封頂，市值權重決定載具
 // 大小）。上下空間動態縮放：以當日最大漲/跌幅為上下限加一點留白，
@@ -321,7 +321,8 @@ function RowList({ rows }: { rows: Row[] }) {
 // 大型海空剖面：全部持股依今日漲跌幅由大到小排成剖面層（SVG 靜態
 // 繪製，widget 是快照、不能跑 Three.js）。每層是一條剖面：上方天空
 // （越往上越接近太空、星星）、海面波浪線、下方海水漸層（越深越暗）。
-// 下跌是潛水艇、跌越多潛越深；上漲依漲幅分級：不到 1%（含平盤）
+// 下跌依跌幅分三級：小跌 0~2% 海龜、中跌 2~5% 潛水艇、大跌
+// 5% 以上沉船（歪斜破帆），跌越多潛越深；上漲依漲幅分級：不到 1%（含平盤）
 // 是海面上的船、1~3% 直升機、3~6% 戰鬥機、6% 以上火箭，高度由
 // 漲跌幅決定、±10% 封頂。不同深度有不同魚（淺層小魚、中層魚、都小小隻點綴，沒有海底，
 // 深海發光燈籠魚），低空一兩隻小鳥點綴。市值權重決定載具大小
@@ -329,11 +330,15 @@ function RowList({ rows }: { rows: Row[] }) {
 // 全標，成組放在每檔正下方的 caption 兩行，不會和上一層看混。
 // ---------------------------------------------------------------------------
 
-type VehicleKind = "ship" | "heli" | "jet" | "rocket" | "sub";
+type VehicleKind = "ship" | "heli" | "jet" | "rocket" | "turtle" | "sub" | "wreck";
 
 function kindFor(changePct: number | null): VehicleKind {
   if (changePct == null || Math.abs(changePct) < 0.05) return "ship";
-  if (changePct < 0) return "sub";
+  if (changePct < 0) {
+    if (changePct <= -5) return "wreck";
+    if (changePct <= -2) return "sub";
+    return "turtle";
+  }
   if (changePct < 1) return "ship";
   if (changePct < 3) return "heli";
   if (changePct < 6) return "jet";
@@ -435,7 +440,7 @@ function VehicleGlyph({
 }) {
   const hash = hashCode(code);
   if (kind === "sub") {
-    const bucket = Math.abs(pct) >= 6 ? 2 : Math.abs(pct) >= 2.5 ? 1 : 0;
+    const bucket = Math.abs(pct) >= 5 ? 2 : Math.abs(pct) >= 2 ? 1 : 0;
     const hull = pickByHash(hash, 0, [
       ["#2f9e7e", "#35a06b", "#2a8f8f", "#3aa655"],
       ["#1f7a63", "#1e7a52", "#176b6e", "#257a4a"],
@@ -473,6 +478,71 @@ function VehicleGlyph({
         ))}
         <circle cx={w * 0.1} cy={-h / 2 - 11} r={1.3} fill="rgba(223,244,255,0.75)" />
         <circle cx={w * 0.18} cy={-h / 2 - 15} r={1.8} fill="rgba(223,244,255,0.55)" />
+      </g>
+    );
+  }
+  if (kind === "turtle") {
+    const shell = pickByHash(hash, 0, ["#4a7c59", "#5d8a4a", "#3f7a6a", "#6b8f4e", "#527a52"]);
+    const skin = pickByHash(hash, 3, ["#7fae7a", "#8fbc8f", "#6f9e72", "#9db98a"]);
+    const scute = pickByHash(hash, 5, ["#3a6b4a", "#4c7a3e", "#2f6656", "#5a7d42"]);
+    return (
+      <g transform={`translate(${x} ${y})`}>
+        {/* 後鰭＋小尾巴 */}
+        <path d={`M${-w * 0.3} 3.4 Q${-w * 0.52} 7.6 ${-w * 0.58} 5.4 Q${-w * 0.46} 2.2 ${-w * 0.34} 1.6 Z`} fill={skin} />
+        <polygon points={`${-w * 0.42},-0.6 ${-w * 0.56},0.8 ${-w * 0.42},2`} fill={skin} />
+        {/* 腹甲 */}
+        <ellipse cx={-w * 0.02} cy={3.2} rx={w * 0.36} ry={3} fill="#d9c98a" />
+        {/* 龜殼（圓頂）＋殼紋盾片 */}
+        <path
+          d={`M${-w * 0.42} 3.4 Q${-w * 0.44} -6.4 ${-w * 0.02} -7.4 Q${w * 0.38} -6.6 ${w * 0.36} 3.4 Z`}
+          fill={shell}
+        />
+        <ellipse cx={-w * 0.2} cy={-3.4} rx={w * 0.11} ry={3.2} fill={scute} opacity={0.85} />
+        <ellipse cx={w * 0.02} cy={-4} rx={w * 0.12} ry={3.4} fill={scute} opacity={0.85} />
+        <ellipse cx={w * 0.22} cy={-3.2} rx={w * 0.09} ry={2.8} fill={scute} opacity={0.85} />
+        <path d={`M${-w * 0.42} 3.4 Q0 5.4 ${w * 0.36} 3.4`} stroke={scute} strokeWidth={1.4} fill="none" />
+        {/* 前鰭（划水姿勢，朝下後方） */}
+        <path d={`M${w * 0.2} 3.8 Q${w * 0.34} 9.4 ${w * 0.16} 10.6 Q${w * 0.04} 7.6 ${w * 0.1} 4.2 Z`} fill={skin} />
+        {/* 頭＋眼睛 */}
+        <ellipse cx={w * 0.48} cy={-0.6} rx={w * 0.13} ry={3.6} fill={skin} />
+        <circle cx={w * 0.53} cy={-1.8} r={1.1} fill="rgba(10,30,45,0.85)" />
+        {/* 泡泡 */}
+        <circle cx={w * 0.58} cy={-7} r={1.2} fill="rgba(223,244,255,0.7)" />
+        <circle cx={w * 0.66} cy={-11} r={1.6} fill="rgba(223,244,255,0.45)" />
+      </g>
+    );
+  }
+  if (kind === "wreck") {
+    const hull = pickByHash(hash, 0, ["#5d6d5e", "#4a5d5a", "#6b5d4f", "#54626b", "#5a6650"]);
+    const sail = pickByHash(hash, 3, ["#d8d2c4", "#c9c2b4", "#b8beb8", "#cfc8b8"]);
+    const tilt = -12 - (hash % 5);
+    return (
+      <g transform={`translate(${x} ${y})`}>
+        <g transform={`rotate(${tilt})`}>
+          {/* 歪斜船身＋船尾樓 */}
+          <path d={`M${-w / 2} -2 L${w / 2 - 5} -2 L${w / 2 + 3} 1.5 L${w / 2 - 3} 5.6 L${-w / 2 + 3} 5.6 Z`} fill={hull} />
+          <rect x={-w / 2} y={-7.6} width={w * 0.3} height={6} rx={1} fill={hull} />
+          <rect x={-w / 2} y={1.8} width={w - 4} height={2} fill="#9a5a3c" opacity={0.85} />
+          {[-0.32, -0.08, 0.16].map((f) => (
+            <circle key={f} cx={w * f} cy={-0.2} r={1.5} fill="#22303a" />
+          ))}
+          {/* 海藻斑 */}
+          <ellipse cx={-w * 0.2} cy={-3.2} rx={4.4} ry={1.8} fill="#2e7d5b" opacity={0.9} />
+          <ellipse cx={w * 0.24} cy={-2.8} rx={3.6} ry={1.5} fill="#3a8f6a" opacity={0.85} />
+          {/* 斷桅＋破帆垂掛 */}
+          <path d={`M${w * 0.04} -2.4 L${w * 0.16} -14.5`} stroke="#6d543a" strokeWidth={2} strokeLinecap="round" />
+          <path d={`M${-w * 0.14} -12.6 L${w * 0.3} -10.8`} stroke="#6d543a" strokeWidth={1.5} strokeLinecap="round" />
+          <path
+            d={`M${w * 0.13} -14.2 L${-w * 0.12} -12.4 L${-w * 0.04} -6.4 L${w * 0.02} -9 L${w * 0.08} -5.8 Z`}
+            fill={sail}
+            opacity={0.95}
+          />
+          {/* 倒在甲板的斷桅段 */}
+          <path d={`M${-w * 0.34} -3.6 L${w * 0.3} -5.2`} stroke="#5d4a36" strokeWidth={1.7} strokeLinecap="round" />
+        </g>
+        {/* 泡泡緩緩冒出 */}
+        <circle cx={w * 0.3} cy={-11} r={1.2} fill="rgba(223,244,255,0.5)" />
+        <circle cx={w * 0.38} cy={-15} r={1.6} fill="rgba(223,244,255,0.35)" />
       </g>
     );
   }
@@ -609,106 +679,6 @@ function VehicleGlyph({
   );
 }
 
-/**
- * 產業徽章（證交所 33 類＋ETF／其他）：大型 widget 的簡化版主題
- * 配件，白底圓徽＋小圖示，掛在載具右上方，與 app 3D 的配件同
- * 一套對應（半導體晶片、航運錨、金融金幣…）。原點在徽章中心。
- */
-function IndustryBadge({
-  industryCode,
-  x,
-  y,
-}: {
-  industryCode: string | null;
-  x: number;
-  y: number;
-}) {
-  const icon = (() => {
-    switch (industryCode) {
-      case "01": // 水泥筒倉
-        return (<><rect x={-2.6} y={-1.5} width={5.2} height={6} fill="#b8c0c7" /><polygon points="-3.4,-1.5 0,-5 3.4,-1.5" fill="#7d8a99" /></>);
-      case "02": // 食品餐盒
-        return (<><rect x={-4.4} y={-1} width={8.8} height={4.6} rx={1} fill="#e07a3f" /><rect x={-4.4} y={-2.6} width={8.8} height={1.8} rx={0.9} fill="#f4f6f8" stroke="#c9d2d9" strokeWidth={0.5} /><circle cx={-2} cy={-3.6} r={1.1} fill="#7fb069" /><circle cx={1.4} cy={-3.6} r={1.1} fill="#d92b3a" /></>);
-      case "03": // 塑膠瓶
-        return (<><rect x={-2.2} y={-0.6} width={4.4} height={5.4} rx={1.4} fill="#4fc3f7" /><rect x={-1.2} y={-3.4} width={2.4} height={2.8} fill="#4fc3f7" /><rect x={-1.4} y={-5} width={2.8} height={1.8} fill="#d92b3a" /></>);
-      case "04": // 紡織線軸
-        return (<><rect x={-2.4} y={-3.4} width={4.8} height={6.8} fill="#c2185b" /><rect x={-3.6} y={-4.8} width={7.2} height={1.6} rx={0.8} fill="#a97c50" /><rect x={-3.6} y={3.2} width={7.2} height={1.6} rx={0.8} fill="#a97c50" /></>);
-      case "05": // 電機齒輪
-        return (<><circle r={3.1} fill="#8a94a0" />{[0, 45, 90, 135].map((a) => (<rect key={a} x={-1} y={-5} width={2} height={10} rx={0.8} fill="#8a94a0" transform={`rotate(${a})`} />))}<circle r={1.5} fill="#f4f6f8" /></>);
-      case "06": // 電器電纜閃電
-        return <polygon points="1.4,-5.4 -3.2,0.8 -0.4,0.8 -1.6,5.4 3.4,-1.2 0.4,-1.2" fill="#f7c948" stroke="#d9a441" strokeWidth={0.5} />;
-      case "08": // 玻璃陶瓷花瓶
-        return (<><path d="M-1.6 -4.8 L1.6 -4.8 L1.2 -1.6 Q4 0.6 2.8 3.6 Q1.6 5.2 0 5.2 Q-1.6 5.2 -2.8 3.6 Q-4 0.6 -1.2 -1.6 Z" fill="#7fb3d5" /><circle cx={1.8} cy={-5} r={1.2} fill="#fb7185" /></>);
-      case "09": // 造紙紙捲
-        return (<><circle r={4.2} fill="#f4f6f8" stroke="#c9d2d9" strokeWidth={0.7} /><circle r={1.7} fill="#a97c50" /><path d="M3.6 2.4 L5.2 5.4 L1.6 5.4" fill="#fdfdfd" stroke="#c9d2d9" strokeWidth={0.5} /></>);
-      case "10": // 鋼鐵 H 型鋼
-        return (<><rect x={-4.6} y={-4.4} width={9.2} height={2} fill="#6f7d8c" /><rect x={-4.6} y={2.4} width={9.2} height={2} fill="#6f7d8c" /><rect x={-1.1} y={-2.4} width={2.2} height={4.8} fill="#55636f" /></>);
-      case "11": // 橡膠輪胎
-        return (<><circle r={4.6} fill="#2b3238" /><circle r={2.2} fill="#b8c0c7" /><circle r={0.9} fill="#5d6871" /></>);
-      case "12": // 汽車
-        return (<><rect x={-5} y={-0.6} width={10} height={3.4} rx={1.2} fill="#d92b3a" /><path d="M-3.2 -0.6 L-1.8 -3.6 L2.4 -3.6 L3.8 -0.6 Z" fill="#bfe6f5" /><circle cx={-3} cy={3.2} r={1.5} fill="#2b3238" /><circle cx={3} cy={3.2} r={1.5} fill="#2b3238" /></>);
-      case "14": // 建材營造吊車
-        return (<><path d="M-3.6 5 L-3.6 -4.6 L5 -4.6 M-3.6 -1.6 L1.6 -4.6" stroke="#e8930c" strokeWidth={1.7} fill="none" strokeLinecap="round" /><path d="M4 -4.6 L4 -0.6" stroke="#2b3238" strokeWidth={0.9} /><rect x={2.4} y={-0.6} width={3.2} height={2.6} fill="#b8c0c7" /></>);
-      case "15": // 航運錨
-        return (<><circle cx={0} cy={-4} r={1.5} fill="none" stroke="#3a5a78" strokeWidth={1.3} /><path d="M0 -2.6 L0 4.6 M-3.2 -0.6 L3.2 -0.6 M-4.4 1.8 Q-4.2 5 0 4.8 Q4.2 5 4.4 1.8 M-4.4 1.8 L-5.2 3.6 M4.4 1.8 L5.2 3.6" stroke="#3a5a78" strokeWidth={1.5} fill="none" strokeLinecap="round" /></>);
-      case "16": // 觀光餐旅行李箱
-        return (<><rect x={-3.6} y={-2.4} width={7.2} height={7.4} rx={1.4} fill="#2a9d8f" /><rect x={-3.6} y={0.2} width={7.2} height={1.6} fill="#f2c14e" /><path d="M-1.8 -2.4 Q-1.8 -5 0 -5 Q1.8 -5 1.8 -2.4" stroke="#2b3238" strokeWidth={1.3} fill="none" /></>);
-      case "17": // 金融保險金幣
-        return (<><circle r={4.6} fill="#f2c14e" stroke="#d9a441" strokeWidth={1} /><circle r={2.8} fill="none" stroke="#d9a441" strokeWidth={1} /><path d="M0 -1.9 L0 1.9 M-1.3 -1 L1.3 -1 M-1.3 0.9 L1.3 0.9" stroke="#b97d0a" strokeWidth={0.9} strokeLinecap="round" /></>);
-      case "18": // 貿易百貨購物袋
-        return (<><path d="M-3.8 -2.2 L3.8 -2.2 L4.4 5 L-4.4 5 Z" fill="#e0672f" /><path d="M-2 -2.2 Q-2 -5.2 0 -5.2 Q2 -5.2 2 -2.2" stroke="#a11d29" strokeWidth={1.3} fill="none" /></>);
-      case "20": // 其他業星星
-        return <polygon points="0,-5.4 1.5,-1.8 5.2,-1.7 2.3,0.7 3.2,4.4 0,2.4 -3.2,4.4 -2.3,0.7 -5.2,-1.7 -1.5,-1.8" fill="#f2c14e" stroke="#d9a441" strokeWidth={0.6} />;
-      case "21": // 化學燒瓶
-        return (<><path d="M-1.4 -5 L1.4 -5 L1.4 -1.8 L4.4 4.4 Q4.6 5.4 3.4 5.4 L-3.4 5.4 Q-4.6 5.4 -4.4 4.4 L-1.4 -1.8 Z" fill="#64b6ac" /><path d="M-2.8 2.2 L2.8 2.2 L4 4.8 L-4 4.8 Z" fill="#2a9d8f" /><circle cx={2.4} cy={-3.4} r={0.9} fill="#bfe6f5" /></>);
-      case "22": // 生技醫療十字
-        return (<><rect x={-4.6} y={-4.6} width={9.2} height={9.2} rx={1.6} fill="#f4f6f8" stroke="#c9d2d9" strokeWidth={0.6} /><path d="M-1.3 -3.4 L1.3 -3.4 L1.3 -1.3 L3.4 -1.3 L3.4 1.3 L1.3 1.3 L1.3 3.4 L-1.3 3.4 L-1.3 1.3 L-3.4 1.3 L-3.4 -1.3 L-1.3 -1.3 Z" fill="#d92b3a" /></>);
-      case "23": // 油電燃氣油桶
-        return (<><rect x={-3} y={-2.6} width={6} height={7.8} rx={1} fill="#37474f" /><rect x={-3} y={-0.6} width={6} height={1.4} fill="#f2a541" /><polygon points="0,-6 1.9,-2.8 -1.9,-2.8" fill="#f07d1a" /></>);
-      case "24": // 半導體晶片
-        return (<><rect x={-3.4} y={-3.4} width={6.8} height={6.8} rx={0.8} fill="#263238" /><rect x={-1.7} y={-1.7} width={3.4} height={3.4} fill="#4fc3f7" />{[-2.2, 0, 2.2].map((o) => (<g key={o} stroke="#8a94a0" strokeWidth={1.1}><path d={`M${o} -5.2 L${o} -3.4 M${o} 3.4 L${o} 5.2 M-5.2 ${o} L-3.4 ${o} M3.4 ${o} L5.2 ${o}`} /></g>))}</>);
-      case "25": // 電腦螢幕
-        return (<><rect x={-4.8} y={-4.2} width={9.6} height={6.6} rx={0.8} fill="#2b3238" /><rect x={-4} y={-3.4} width={8} height={5} fill="#4a90c4" /><path d="M0 2.4 L0 4.2 M-2.6 5 L2.6 5" stroke="#2b3238" strokeWidth={1.3} strokeLinecap="round" /></>);
-      case "26": // 光電燈泡
-        return (<><circle cx={0} cy={-1.2} r={3.6} fill="#ffd23f" stroke="#d9a441" strokeWidth={0.7} /><rect x={-1.6} y={2.6} width={3.2} height={2.4} rx={0.6} fill="#8a94a0" /></>);
-      case "27": // 通信網路衛星碟
-        return (<><path d="M-4.6 -3.4 Q0 2.6 4.6 -3.4 Q0 -0.6 -4.6 -3.4 Z" fill="#b8c0c7" /><path d="M0 0.4 L0 4.6 M-2.8 5.2 L2.8 5.2 M0 -0.4 L2.8 -3.2" stroke="#5d6871" strokeWidth={1.3} strokeLinecap="round" /><circle cx={3} cy={-3.6} r={1.1} fill="#4fc3f7" /></>);
-      case "28": // 電子零組件電路板
-        return (<><rect x={-4.8} y={-3.8} width={9.6} height={7.6} rx={0.8} fill="#1e7a52" /><rect x={-3.6} y={-2.4} width={3.6} height={2.8} fill="#263238" /><circle cx={2.8} cy={-1.6} r={1.3} fill="#4a90c4" /><path d="M-3.6 2.4 L3.8 2.4 M1.2 0.4 L1.2 2.4" stroke="#a7f3d0" strokeWidth={0.9} /></>);
-      case "29": // 電子通路紙箱
-        return (<><rect x={-4.4} y={-3.4} width={8.8} height={7.6} rx={0.6} fill="#c99a63" /><path d="M-4.4 -1 L4.4 -1 M0 -3.4 L0 -1" stroke="#a97c50" strokeWidth={1.2} /><rect x={1} y={0.8} width={2.8} height={2} fill="#f4f6f8" /></>);
-      case "30": // 資訊服務程式括號
-        return (<><path d="M-1.8 -4 L-4.6 0 L-1.8 4 M1.8 -4 L4.6 0 L1.8 4" stroke="#1d7fb8" strokeWidth={1.7} fill="none" strokeLinecap="round" strokeLinejoin="round" /><path d="M1 -4.4 L-1 4.4" stroke="#e8930c" strokeWidth={1.4} strokeLinecap="round" /></>);
-      case "31": // 其他電子電路節點
-        return (<><path d="M0 0 L-3.8 -3 M0 0 L4 -2.4 M0 0 L0.4 4.2" stroke="#5d6871" strokeWidth={1.2} /><circle r={1.9} fill="#7c6ff0" /><circle cx={-4} cy={-3.2} r={1.4} fill="#4fc3f7" /><circle cx={4.2} cy={-2.6} r={1.4} fill="#4fc3f7" /><circle cx={0.4} cy={4.4} r={1.4} fill="#4fc3f7" /></>);
-      case "32": // 文化創意調色盤
-        return (<><ellipse rx={5} ry={4.2} fill="#e8dcc8" /><circle cx={-2.6} cy={-1.6} r={1.2} fill="#d92b3a" /><circle cx={0.4} cy={-2.4} r={1.2} fill="#f2c14e" /><circle cx={2.8} cy={-0.6} r={1.2} fill="#4a90c4" /><circle cx={-0.8} cy={1.8} r={1.2} fill="#7fb069" /></>);
-      case "33": // 農業科技幼苗
-        return (<><path d="M0 5 L0 -0.6" stroke="#2e7d32" strokeWidth={1.5} strokeLinecap="round" /><ellipse cx={-2.4} cy={-2.2} rx={2.6} ry={1.4} fill="#43a047" transform="rotate(-32 -2.4 -2.2)" /><ellipse cx={2.4} cy={-3.4} rx={2.6} ry={1.4} fill="#66bb6a" transform="rotate(32 2.4 -3.4)" /><ellipse cx={0} cy={5} rx={3.6} ry={1.1} fill="#8a5a3b" /></>);
-      case "34": // 電子商務購物車
-        return (<><path d="M-5 -3.6 L-3.8 -3.6 L-2.8 2.4 L4.2 2.4 L5.2 -2.4 L-3.4 -2.4" stroke="#1d7fb8" strokeWidth={1.5} fill="none" strokeLinejoin="round" /><circle cx={-2} cy={4.6} r={1.3} fill="#2b3238" /><circle cx={3.4} cy={4.6} r={1.3} fill="#2b3238" /></>);
-      case "35": // 綠能環保風機
-        return (<><path d="M0 5.4 L0 -1" stroke="#8a94a0" strokeWidth={1.6} strokeLinecap="round" />{[90, 210, 330].map((a) => (<path key={a} d="M0 -1.6 L0 -5.6" stroke="#2a9d8f" strokeWidth={2} strokeLinecap="round" transform={`rotate(${a - 90} 0 -1.6)`} />))}<circle cx={0} cy={-1.6} r={1.3} fill="#2a9d8f" /></>);
-      case "36": // 數位雲端雲
-        return (<><ellipse cx={-2.2} cy={1.4} rx={3.2} ry={2.2} fill="#d6ecfa" /><ellipse cx={1.4} cy={-0.6} rx={3.6} ry={2.9} fill="#ffffff" stroke="#c9e2f2" strokeWidth={0.6} /><ellipse cx={3} cy={1.8} rx={2.6} ry={1.9} fill="#eaf6fd" /></>);
-      case "37": // 運動休閒籃球
-        return (<><circle r={4.8} fill="#e07a3f" /><path d="M-4.8 0 L4.8 0 M0 -4.8 L0 4.8 M-3.4 -3.4 Q0 0 -3.4 3.4 M3.4 -3.4 Q0 0 3.4 3.4" stroke="#7a3b1e" strokeWidth={0.8} fill="none" /></>);
-      case "38": // 居家生活房子
-        return (<><rect x={-3.6} y={-0.4} width={7.2} height={5.4} fill="#f6e3c5" /><polygon points="-4.8,-0.4 0,-5 4.8,-0.4" fill="#c94f42" /><rect x={-1.1} y={1.6} width={2.2} height={3.4} fill="#8a5a3b" /></>);
-      case "91": // 存託憑證捲軸
-        return (<><rect x={-3.8} y={-4.6} width={7.6} height={9.2} rx={0.8} fill="#fdf6e3" stroke="#d9c98a" strokeWidth={0.7} /><path d="M-2.4 -2.2 L2.4 -2.2 M-2.4 0.2 L1.2 0.2" stroke="#8a94a0" strokeWidth={0.9} strokeLinecap="round" /><circle cx={1.9} cy={2.8} r={1.3} fill="#d92b3a" /></>);
-      default: // ETF／其他：一籃子成分股
-        return (<><path d="M-4.6 -0.4 L4.6 -0.4 L3.6 5 L-3.6 5 Z" fill="#8a6d4b" /><path d="M-2.8 -0.4 Q0 -5.4 2.8 -0.4" stroke="#6d543a" strokeWidth={1.3} fill="none" /><circle cx={-2.2} cy={-1.4} r={1.4} fill="#f2c14e" /><circle cx={0.6} cy={-2} r={1.3} fill="#4fc3f7" /><circle cx={3} cy={-1.2} r={1.2} fill="#fb7185" /></>);
-    }
-  })();
-  return (
-    <g transform={`translate(${x} ${y})`} aria-hidden="true">
-      <circle r={7} fill="rgba(255,255,255,0.94)" stroke="rgba(90,110,125,0.45)" strokeWidth={0.8} />
-      {icon}
-    </g>
-  );
-}
-
 function LargeSeaAir({
   data,
   loading,
@@ -720,7 +690,7 @@ function LargeSeaAir({
 }) {
   const rows = data?.rows ?? [];
 
-  // 依漲跌幅由大到小排剖面層：最上面火箭/飛機、最下面最深的潛水艇。
+  // 依漲跌幅由大到小排剖面層：最上面火箭/飛機、最下面最深的沉船。
   const sorted = [...rows].sort(
     (a, b) => (b.changePct ?? -Infinity) - (a.changePct ?? -Infinity),
   );
@@ -732,7 +702,7 @@ function LargeSeaAir({
   const innerW = VIEW_W - MARGIN_X * 2;
   const plotW = innerW / cols;
   // 動態垂直範圍：剖面總高固定，天空/海水比例依當日最大漲/跌幅
-  // 分配（各保留最小條高，船桅/潛水艇不溢出）。
+  // 分配（各保留最小條高，船桅/水下物件不溢出）。
   const range = verticalRangeFor(rows.map((r) => r.changePct));
   const PROFILE_H = 105;
   const SKY_H = Math.max(13, Math.min(PROFILE_H - 13, PROFILE_H * range.seaFraction));
@@ -759,7 +729,7 @@ function LargeSeaAir({
     const vehicleY =
       kind === "ship"
         ? seaY - 1
-        : kind === "sub"
+        : kind === "turtle" || kind === "sub" || kind === "wreck"
           ? seaY + 4 + (Math.abs(capped) / Math.abs(range.bottom)) * (SEA_H - 10)
           : seaY - 6 - (capped / range.top) * Math.max(0, SKY_H - 14);
 
@@ -767,11 +737,6 @@ function LargeSeaAir({
       <g key={row.code}>
         <title>{`${row.name} ${row.code} ${fmtPct(row.changePct)}${row.industry.name ? ` · ${row.industry.name}` : ""}`}</title>
         <VehicleGlyph kind={kind} x={plotCx} y={vehicleY} w={w} pct={pct} code={row.code} />
-        <IndustryBadge
-          industryCode={row.industry.code}
-          x={plotCx + w * 0.44}
-          y={vehicleY - (kind === "rocket" ? 4 : 10)}
-        />
         <text
           x={plotCx}
           y={terraceTop + SKY_H + SEA_H + 10}
@@ -862,8 +827,8 @@ function LargeSeaAir({
           ) : (
             <>
               <BreadthLine data={data} fontSize={12} />
-              <span className="widget-caption" style={{ fontSize: 11.5, whiteSpace: "nowrap" }}>
-                {data.count} 支 · 船→火箭漲 · 潛水艇跌 · 高度＝漲跌幅
+              <span className="widget-caption" style={{ fontSize: 11, whiteSpace: "nowrap" }}>
+                船→火箭 · 海龜→沉船 · 高度＝漲跌幅
               </span>
             </>
           )}
@@ -873,7 +838,7 @@ function LargeSeaAir({
       {n > 0 ? (
         <svg
           role="img"
-          aria-label={`全部 ${rows.length} 支持股海空剖面，下跌是潛水艇、跌越多潛越深，海水越深顏色越深；上漲依漲幅是船、直升機、戰鬥機、火箭，越高越接近太空，高度與深度代表今日漲跌幅`}
+          aria-label={`全部 ${rows.length} 支持股海空剖面，下跌依跌幅是海龜、潛水艇、沉船，跌越多潛越深，海水越深顏色越深；上漲依漲幅是船、直升機、戰鬥機、火箭，越高越接近太空，高度與深度代表今日漲跌幅`}
           viewBox={viewBox}
           preserveAspectRatio="xMidYMid meet"
           style={{ flex: "1 1 0", minHeight: 0, width: "100%", display: "block" }}
