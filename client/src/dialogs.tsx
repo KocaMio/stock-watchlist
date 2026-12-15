@@ -5,7 +5,6 @@ import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
 import { api } from "./api";
 import { fmtInt, fmtPrice, fmtQuotePrice, isTxFutures, stockPointValue, type NewsFilterKey, type StockRow, type TabInfo } from "./format";
-import type { SortDir, SortKey, SortOption, SortPref } from "./sort";
 import { Switch } from "./Switch";
 
 const FIELDS = actionFields<typeof Actions>();
@@ -1448,107 +1447,6 @@ export function ManageNewsFiltersModal({
         type="button"
         onClick={onClose}
         className="mt-4 w-full rounded-lg bg-[var(--accent)] px-4 py-2 font-medium text-[var(--on-accent)]"
-      >
-        完成
-      </button>
-    </ModalShell>
-  );
-}
-
-// ---------------------------------------------------------------------------
-// 檢視排序選單：只改顯示順序，永遠不寫入手動順序（手動順序只能靠長按拖曳）。
-// ---------------------------------------------------------------------------
-
-export function SortModal({
-  options,
-  pref,
-  showPnl,
-  onChange,
-  onClose,
-}: {
-  options: SortOption[];
-  pref: SortPref;
-  /** 未實現損益%排序只在顯示損益開啟時可選，避免排序洩漏損益資訊。 */
-  showPnl: boolean;
-  onChange: (pref: SortPref) => void;
-  onClose: () => void;
-}) {
-  const isManual = pref.key === "manual";
-
-  const directionButton = (dir: SortDir, label: string) => {
-    const active = pref.dir === dir;
-    return (
-      <button
-        type="button"
-        aria-pressed={active}
-        aria-label={`排序方向 ${label}`}
-        disabled={isManual}
-        onClick={() => onChange({ ...pref, dir })}
-        className={`flex-1 rounded-lg px-3 py-2 text-sm font-medium disabled:opacity-40 ${
-          active && !isManual
-            ? "bg-[var(--accent)] text-[var(--on-accent)]"
-            : "border border-[var(--border)] text-[var(--dim)]"
-        }`}
-      >
-        {label}
-      </button>
-    );
-  };
-
-  return (
-    <ModalShell title="排序" onClose={onClose}>
-      <div className="mb-3 flex gap-2" role="group" aria-label="排序方向">
-        {directionButton("desc", "由大到小 ↓")}
-        {directionButton("asc", "由小到大 ↑")}
-      </div>
-      {isManual && (
-        <p className="mb-3 text-xs text-[var(--dim)]">手動排序不分方向，順序由長按拖曳決定。</p>
-      )}
-      <ul className="space-y-1" role="radiogroup" aria-label="排序方式">
-        {options.map((option) => {
-          const selected = pref.key === option.key;
-          const disabled = option.key === "pnlPct" && !showPnl;
-          return (
-            <li key={option.key}>
-              <button
-                type="button"
-                role="radio"
-                aria-checked={selected}
-                aria-label={`排序方式 ${option.label}${disabled ? "，開啟顯示損益後可用" : ""}`}
-                disabled={disabled}
-                onClick={() => onChange({ key: option.key as SortKey, dir: pref.dir })}
-                className={`flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-left disabled:opacity-40 ${
-                  selected ? "bg-[var(--bg)] ring-1 ring-[var(--accent)]" : "hover:bg-[var(--bg)]"
-                }`}
-              >
-                <span
-                  aria-hidden="true"
-                  className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-xs ${
-                    selected
-                      ? "bg-[var(--accent)] text-[var(--on-accent)]"
-                      : "border border-[var(--border)] text-transparent"
-                  }`}
-                >
-                  ✓
-                </span>
-                <span className="min-w-0 flex-1">
-                  <span className="block text-base font-medium">{option.label}</span>
-                  <span className="block text-xs text-[var(--dim)]">
-                    {disabled ? "開啟「顯示損益」後可用" : option.description}
-                  </span>
-                </span>
-              </button>
-            </li>
-          );
-        })}
-      </ul>
-      <p className="mt-3 text-xs text-[var(--dim)]">
-        檢視排序只改變顯示順序，不會動到你拖曳排好的手動順序。
-      </p>
-      <button
-        type="button"
-        onClick={onClose}
-        className="mt-3 w-full rounded-lg bg-[var(--accent)] px-4 py-2 font-medium text-[var(--on-accent)]"
       >
         完成
       </button>

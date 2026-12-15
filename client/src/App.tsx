@@ -17,14 +17,13 @@ CreateTabModal,
 EditHoldingModal,
 ManageTabsModal,
 RemoveStockModal,
-SortModal,
 } from "./dialogs";
 import {
 DEFAULT_SORT_PREF,
 isSortKey,
-sortButtonLabel,
-sortOptionsFor,
+nextSortPref,
 sortStocks,
+type SortKey,
 type SortPref,
 } from "./sort";
 import {
@@ -267,7 +266,6 @@ function Overview({
   const [manageOpen, setManageOpen] = useState(false);
   // 左滑露出的操作按鈕一次只開一張；切換分頁或點卡片以外的地方就關閉。
   const [openCardId, setOpenCardId] = useState<number | null>(null);
-  const [sortOpen, setSortOpen] = useState(false);
   const [sortPrefs, setSortPrefs] = useState<Record<number, SortPref>>(loadSortPrefs);
   // 正在按住/滑動的卡片；操作中不重新排序，避免卡片在手指下跳動。
   const [interactingId, setInteractingId] = useState<number | null>(null);
@@ -317,16 +315,10 @@ function Overview({
   };
   const showTerrain = !isNews && activeTab != null && activeView === "terrain";
 
-  const sortOptions = sortOptionsFor(isHoldings);
-  const storedPref =
-    activeTab != null ? (sortPrefs[activeTab.id] ?? DEFAULT_SORT_PREF) : DEFAULT_SORT_PREF;
-  // 存下來的排序若不適用於這個分頁（或損益%但顯示損益關閉），一律退回手動，
-  // 避免排序順序洩漏損益資訊。
+  // 舊版進階排序（今日影響/市值權重/30日/損益%）已移除，存下來的舊偏好
+  // 在 loadSortPrefs 就會被 isSortKey 濾掉、退回手動排序。
   const sortPref: SortPref =
-    sortOptions.some((o) => o.key === storedPref.key) &&
-    !(storedPref.key === "pnlPct" && !showPnl)
-      ? storedPref
-      : DEFAULT_SORT_PREF;
+    activeTab != null ? (sortPrefs[activeTab.id] ?? DEFAULT_SORT_PREF) : DEFAULT_SORT_PREF;
   const isManualSort = sortPref.key === "manual";
 
   const setSortPref = (pref: SortPref) => {
@@ -342,17 +334,8 @@ function Overview({
     });
   };
 
-  // 排序中途關閉「顯示損益」：損益%排序自動切回手動排序並存回。
-  useEffect(() => {
-    if (isHoldings && !showPnl && storedPref.key === "pnlPct") {
-      setSortPref(DEFAULT_SORT_PREF);
-    }
-    // setSortPref 只依 activeTab 寫入，storedPref/showPnl 變化時檢查即可。
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isHoldings, showPnl, storedPref.key, activeTab?.id]);
-
   const showSortHint = () => {
-    setSortHint("切回手動排序才能拖曳排序");
+    setSortHint("檢視排序中不能拖曳；長按欄位標題回手動排序");
     if (sortHintTimer.current != null) window.clearTimeout(sortHintTimer.current);
     sortHintTimer.current = window.setTimeout(() => setSortHint(""), 2500);
   };
@@ -768,25 +751,6 @@ function Overview({
                 3D 全景
               </button>
             </div>
-            {!showTerrain && (
-            <button
-              type="button"
-              onClick={() => {
-                setOpenCardId(null);
-                setSortOpen(true);
-              }}
-              disabled={activeTab == null}
-              aria-label={`排序方式，目前${sortButtonLabel(sortPref)}`}
-              className={`flex min-h-9 items-center gap-1 rounded-lg border px-3 text-sm disabled:opacity-50 ${
-                isManualSort
-                  ? "border-[var(--border)]"
-                  : "border-[var(--accent)] font-medium text-[var(--accent)]"
-              }`}
-            >
-              <span aria-hidden="true">⇅</span>
-              {sortButtonLabel(sortPref)}
-            </button>
-            )}
           </div>
         </div>
 
@@ -883,8 +847,20 @@ function Overview({
           />
           </Suspense>
         )}
-        {!showTerrain && (
-        <ul ref={listRef} className="mt-3 space-y-2">
+        {!showTerrain && displayedStocks.length > 0 && (
+        <div className="mt-3 overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--surface)]">
+        <SortHeader
+          pref={sortPref}
+          onSort={(key) => {
+            setOpenCardId(null);
+            setSortPref(nextSortPref(sortPref, key));
+          }}
+          onManual={() => {
+            setOpenCardId(null);
+            setSortPref(DEFAULT_SORT_PREF);
+          }}
+        />
+        <ul ref={listRef} className="divide-y divide-[var(--border)]">
           {displayedStocks.map((stock, index) => {
             const isDragSource = dragRender?.id === stock.id;
             let shiftY = 0;
@@ -934,21 +910,13 @@ function Overview({
             );
           })}
         </ul>
+        </div>
         )}
           </>
         )}
         </PullToRefresh>
       </main>
 
-      {sortOpen && activeTab && (
-        <SortModal
-          options={sortOptions}
-          pref={sortPref}
-          showPnl={isHoldings && showPnl}
-          onChange={setSortPref}
-          onClose={() => setSortOpen(false)}
-        />
-      )}
       {createOpen && (
         <CreateTabModal onClose={() => setCreateOpen(false)} onCreated={onSelectTab} />
       )}
@@ -965,6 +933,100 @@ function Overview({
             }
           }}
         />
+      )}
+    </div>
+  );
+}
+
+/** 清單表格欄寬：股票｜股價｜漲跌幅｜即時走勢，表頭與列共用。 */
+const LIST_GRID =
+  "grid grid-cols-[minmax(0,1fr)_86px_74px_60px] items-center gap-1.5 px-2.5 sm:grid-cols-[minmax(0,1.25fr)_minmax(96px,0.72fr)_minmax(92px,0.92fr)_minmax(96px,1fr)] sm:gap-2 sm:px-4";
+
+/**
+ * 表格欄位標題：點股票/股價/漲跌幅直接檢視排序（首次方向 → 反方向 →
+ * 回手動），長按任一標題直接回手動排序；走勢欄不排序。檢視排序不寫回
+ * 手動順序，手動順序只能長按拖曳列改變。
+ */
+function SortHeader({
+  pref,
+  onSort,
+  onManual,
+}: {
+  pref: SortPref;
+  onSort: (key: Exclude<SortKey, "manual">) => void;
+  onManual: () => void;
+}) {
+  const timer = useRef<number | null>(null);
+  const suppressClick = useRef(false);
+  const cancel = () => {
+    if (timer.current != null) {
+      window.clearTimeout(timer.current);
+      timer.current = null;
+    }
+  };
+  useEffect(() => cancel, []);
+
+  const column = (
+    key: Exclude<SortKey, "manual">,
+    label: string,
+    align: "left" | "right",
+  ) => {
+    const active = pref.key === key;
+    return (
+      <button
+        type="button"
+        aria-label={`依${label}排序${active ? `，目前${pref.dir === "desc" ? "由大到小" : "由小到大"}，再點切換` : ""}；長按回手動排序`}
+        title="點按排序，長按回手動排序"
+        onClick={() => {
+          if (suppressClick.current) {
+            suppressClick.current = false;
+            return;
+          }
+          onSort(key);
+        }}
+        onPointerDown={(e) => {
+          if (e.pointerType === "mouse" && e.button !== 0) return;
+          cancel();
+          suppressClick.current = false;
+          timer.current = window.setTimeout(() => {
+            timer.current = null;
+            suppressClick.current = true;
+            try {
+              navigator.vibrate?.(10);
+            } catch {
+              // 不支援震動的裝置直接略過。
+            }
+            onManual();
+          }, 450);
+        }}
+        onPointerUp={cancel}
+        onPointerLeave={cancel}
+        onPointerCancel={cancel}
+        onContextMenu={(e) => e.preventDefault()}
+        className={`flex min-h-8 touch-pan-y select-none items-center gap-0.5 py-1 [-webkit-touch-callout:none] ${
+          align === "right" ? "justify-end text-right" : "justify-start text-left"
+        } ${active ? "font-semibold text-[var(--accent)]" : "text-[var(--dim)]"}`}
+      >
+        {label}
+        <span aria-hidden="true" className="text-[10px]">
+          {active ? (pref.dir === "desc" ? "▼" : "▲") : "⇅"}
+        </span>
+      </button>
+    );
+  };
+
+  return (
+    <div className="border-b border-[var(--border)]">
+      <div className={`${LIST_GRID} text-xs`}>
+        {column("nameCode", "股票", "left")}
+        {column("price", "股價", "right")}
+        {column("todayPct", "漲跌幅", "right")}
+        <span className="py-1 text-right text-[var(--dim)]">即時走勢</span>
+      </div>
+      {pref.key !== "manual" && (
+        <p className="px-3 pb-1.5 text-[11px] text-[var(--dim)] sm:px-4">
+          檢視排序中 · 長按標題回手動排序
+        </p>
       )}
     </div>
   );
@@ -1504,12 +1566,12 @@ function StockCard({
             : undefined,
         zIndex: isDragSource ? 20 : undefined,
       }}
-      className={`relative overflow-hidden rounded-xl border bg-[var(--surface)] ${
+      className={`relative overflow-hidden bg-[var(--surface)] ${
         isDragSource
-          ? "border-[var(--accent)] shadow-2xl ring-2 ring-[var(--accent)]"
+          ? "shadow-2xl ring-2 ring-inset ring-[var(--accent)]"
           : sortDragActive
-            ? "border-[var(--border)] transition-transform duration-200 ease-out"
-            : "border-[var(--border)]"
+            ? "transition-transform duration-200 ease-out"
+            : ""
       }`}
     >
       <div
@@ -1546,19 +1608,21 @@ function StockCard({
           }
         }}
         style={{ transform: `translateX(${-offset}px)` }}
-        className={`relative z-10 flex touch-pan-y select-none items-center gap-2 bg-[var(--surface)] px-3 py-3 [-webkit-touch-callout:none] sm:gap-3 sm:px-4 ${isDragSource ? "cursor-grabbing" : "cursor-pointer"} ${
+        className={`relative z-10 ${LIST_GRID} touch-pan-y select-none bg-[var(--surface)] py-2 [-webkit-touch-callout:none] ${isDragSource ? "cursor-grabbing" : "cursor-pointer"} ${
           dragging ? "" : "transition-transform duration-200 ease-out"
         }`}
       >
-        <div className="min-w-0 flex-1">
-          <div className="flex items-baseline gap-1.5 sm:gap-2">
-            <span className="min-w-0 truncate text-[15px] font-semibold leading-snug sm:text-base">{stock.name}</span>
-            <span className="shrink-0 font-mono text-xs text-[var(--dim)] sm:text-sm">{stock.code}</span>
+        {/* 股票欄：名稱＋代號，下方報價時間/來源（期貨含合約月份）；
+            顯示損益時再加一行持股/部位資訊。 */}
+        <div className="min-w-0">
+          <div className="line-clamp-2 text-[15px] font-semibold leading-snug sm:text-base">
+            {stock.name}
           </div>
-          {/* 來源行不截斷：小螢幕字級略小、必要時換行，「證交所 MIS」完整可見。 */}
-          <div className="mt-0.5 text-[11px] leading-snug text-[var(--dim)] sm:text-xs">
+          <div className="truncate text-[11px] leading-snug text-[var(--dim)] sm:text-xs">
+            <span className="font-mono">{stock.code}</span>
             {quote ? (
               <>
+                {" · "}
                 {fmtQuoteTime(quote.quoteTime)}
                 {quoteSourceLabel(quote.source) && <> · {quoteSourceLabel(quote.source)}</>}
                 {contractMonthLabel(stock.symbol, quote.contractMonth) && (
@@ -1569,68 +1633,88 @@ function StockCard({
                 )}
               </>
             ) : (
-              "尚無報價"
+              " · 尚無報價"
             )}
           </div>
           {pnl && (
-            <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-0.5 font-mono text-xs text-[var(--dim)]">
+            <div className="truncate font-mono text-[11px] leading-snug text-[var(--dim)]">
               {pnl.isFuture ? (
                 <>
-                  <span>
-                    {(stock.shares ?? 0) < 0 ? "空單" : "多單"}{" "}
-                    <span className="text-[var(--text)]">{fmtInt(Math.abs(stock.shares ?? 0))} 口</span>
-                  </span>
-                  <span>
-                    進場{" "}
-                    <span className="text-[var(--text)]">
-                      {fmtQuotePrice(stock.costPrice, stock.instrumentType, stock.symbol)} 點
-                    </span>
-                    <span>（{fmtInt(stockPointValue(stock))} 元/點）</span>
-                  </span>
-                  <span className={trendClass(pnl.pnl)}>損益 {fmtSignedInt(pnl.pnl)}</span>
+                  {(stock.shares ?? 0) < 0 ? "空單" : "多單"} {fmtInt(Math.abs(stock.shares ?? 0))} 口
+                  {" · 進場 "}
+                  {fmtQuotePrice(stock.costPrice, stock.instrumentType, stock.symbol)} 點
                 </>
               ) : (
                 <>
-                  <span>
-                    持股 <span className="text-[var(--text)]">{fmtInt(stock.shares)}</span>
-                  </span>
-                  <span>
-                    成本 <span className="text-[var(--text)]">{fmtPrice(stock.costPrice)}</span>
-                  </span>
-                  <span>
-                    市值 <span className="text-[var(--text)]">{fmtInt(pnl.marketValue)}</span>
-                  </span>
-                  <span className={trendClass(pnl.pnl)}>
-                    {fmtSignedInt(pnl.pnl)}（{fmtPct(pnl.pnlPct)}）
-                  </span>
+                  持股 {fmtInt(stock.shares)} · 成本 {fmtPrice(stock.costPrice)}
                 </>
               )}
             </div>
           )}
         </div>
-        {quote ? (
-          <>
-            <div className="hidden shrink-0 sm:block">
-              <IntradaySparkline intraday={quote.intraday} prevClose={quote.prevClose} change={quote.change} />
-            </div>
-            <div className="shrink-0 sm:hidden">
-              <IntradaySparkline intraday={quote.intraday} prevClose={quote.prevClose} change={quote.change} width={52} height={28} />
-            </div>
-            <div className="w-[112px] shrink-0 text-right sm:w-[128px]">
-              <div className={`whitespace-nowrap font-mono text-lg font-bold leading-tight sm:text-xl ${trendClass(quote.change)}`}>
-                {fmtQuotePrice(quote.price, stock.instrumentType, stock.symbol)}
-                <span className="ml-1 align-middle text-[10px] font-normal text-[var(--dim)]">
-                  {unitLabel(stock.currency, stock.instrumentType)}
-                </span>
+        {/* 股價欄 */}
+        <div
+          className={`whitespace-nowrap text-right font-mono text-[15px] font-bold leading-tight sm:text-lg ${
+            quote ? trendClass(quote.change) : "text-[var(--dim)]"
+          }`}
+        >
+          {quote ? (
+            <>
+              {fmtQuotePrice(quote.price, stock.instrumentType, stock.symbol)}
+              {/* 窄寬度隱藏幣別（TWD/USD）與指數的「點」省欄寬，期貨的「點」保留。 */}
+              <span
+                className={`ml-0.5 align-middle text-[10px] font-normal text-[var(--dim)] ${
+                  stock.instrumentType === "FUTURE" ? "" : "hidden sm:inline"
+                }`}
+              >
+                {unitLabel(stock.currency, stock.instrumentType)}
+              </span>
+            </>
+          ) : (
+            "—"
+          )}
+        </div>
+        {/* 漲跌幅欄：漲跌金額＋%兩行；顯示損益時下方再加一行損益。 */}
+        <div className="text-right font-mono leading-tight">
+          {quote ? (
+            <>
+              <div className={`whitespace-nowrap text-[13px] sm:text-sm ${trendClass(quote.change)}`}>
+                {quote.change != null && quote.change !== 0 && (
+                  <span aria-hidden="true">{quote.change > 0 ? "▲" : "▼"}</span>
+                )}
+                {fmtQuoteChange(quote.change, stock.instrumentType, stock.symbol)}
               </div>
-              <div className={`font-mono text-xs ${trendClass(quote.change)}`}>
-                {fmtQuoteChange(quote.change, stock.instrumentType, stock.symbol)} {fmtPct(quote.changePct)}
+              <div className={`whitespace-nowrap text-[13px] sm:text-sm ${trendClass(quote.change)}`}>
+                {fmtPct(quote.changePct)}
               </div>
+            </>
+          ) : (
+            <div className="text-[var(--dim)]">—</div>
+          )}
+          {pnl && (
+            <div className={`text-[11px] leading-snug ${trendClass(pnl.pnl)}`}>
+              <span className="whitespace-nowrap">損益 {fmtSignedInt(pnl.pnl)}</span>
+              {pnl.pnlPct != null && (
+                <span className="block whitespace-nowrap sm:inline"> ({fmtPct(pnl.pnlPct)})</span>
+              )}
             </div>
-          </>
-        ) : (
-          <div className="font-mono text-[var(--dim)]">—</div>
-        )}
+          )}
+        </div>
+        {/* 即時走勢欄：當日分時小線圖＋昨收虛線。 */}
+        <div className="flex justify-end overflow-hidden">
+          {quote ? (
+            <>
+              <span className="hidden sm:block">
+                <IntradaySparkline intraday={quote.intraday} prevClose={quote.prevClose} change={quote.change} width={112} height={34} />
+              </span>
+              <span className="sm:hidden">
+                <IntradaySparkline intraday={quote.intraday} prevClose={quote.prevClose} change={quote.change} width={60} height={32} />
+              </span>
+            </>
+          ) : (
+            <span className="font-mono text-[var(--dim)]">—</span>
+          )}
+        </div>
       </div>
       {/* 操作按鈕藏在卡片底層右側，左滑才露出；DOM 放在卡片內容之後，
           鍵盤 Tab 順序是先卡片、再按鈕。未滑開時不可聚焦、不可見。 */}

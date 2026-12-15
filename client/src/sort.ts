@@ -1,17 +1,17 @@
 // 檢視排序：只影響當下顯示順序，不改變保存的手動順序（tab_items.sort_order）。
 // 每個分頁各自記住排序方式與方向（localStorage），重開 app 保持。
+// 排序入口是清單欄位標題（股票/股價/漲跌幅），點按循環：
+// 首次方向 → 反方向 → 回手動排序；長按任一標題直接回手動。
 
-import { isFutureInstrument, stockPointValue, type StockRow } from "./format";
+/** 排序需要的最小列形狀（結構型別，不依賴 format/server 型別，
+ * extension 測試可直接 import 本檔）。 */
+export interface SortableRow {
+  code: string;
+  name: string;
+  quote: { price: number | null; changePct: number | null } | null;
+}
 
-export type SortKey =
-  | "manual"
-  | "todayPct"
-  | "todayImpact"
-  | "marketValue"
-  | "trend30"
-  | "pnlPct"
-  | "price"
-  | "nameCode";
+export type SortKey = "manual" | "todayPct" | "price" | "nameCode";
 
 export type SortDir = "desc" | "asc";
 
@@ -22,123 +22,28 @@ export interface SortPref {
 
 export const DEFAULT_SORT_PREF: SortPref = { key: "manual", dir: "desc" };
 
-export interface SortOption {
-  key: SortKey;
-  label: string;
-  /** 排序按鈕上的短標籤。 */
-  shortLabel: string;
-  description: string;
-}
-
-const OPTIONS: Record<SortKey, SortOption> = {
-  manual: {
-    key: "manual",
-    label: "手動排序",
-    shortLabel: "手動排序",
-    description: "長按拖曳排好的順序",
-  },
-  todayPct: {
-    key: "todayPct",
-    label: "今日漲跌%",
-    shortLabel: "今日漲跌",
-    description: "今天漲跌幅大小",
-  },
-  todayImpact: {
-    key: "todayImpact",
-    label: "今日影響",
-    shortLabel: "今日影響",
-    description: "股數 × 今日漲跌的絕對值，誰最影響組合",
-  },
-  marketValue: {
-    key: "marketValue",
-    label: "市值權重",
-    shortLabel: "市值權重",
-    description: "股數 × 現價，部位大小",
-  },
-  trend30: {
-    key: "trend30",
-    label: "近30天漲跌%",
-    shortLabel: "近30天",
-    description: "近 30 個交易日收盤首尾漲跌",
-  },
-  pnlPct: {
-    key: "pnlPct",
-    label: "未實現損益%",
-    shortLabel: "損益%",
-    description: "現價相對成本價的漲跌",
-  },
-  price: {
-    key: "price",
-    label: "價格",
-    shortLabel: "價格",
-    description: "目前價格高低",
-  },
-  nameCode: {
-    key: "nameCode",
-    label: "名稱/代號",
-    shortLabel: "名稱/代號",
-    description: "依代號英數順序，方便找股票",
-  },
-};
-
-/** 庫存清單六種實用排序（＋手動）；自選/指數/自建分頁沒有部位，改放價格。 */
-export function sortOptionsFor(isHoldings: boolean): SortOption[] {
-  const keys: SortKey[] = isHoldings
-    ? ["manual", "todayPct", "todayImpact", "marketValue", "trend30", "pnlPct", "nameCode"]
-    : ["manual", "todayPct", "trend30", "price", "nameCode"];
-  return keys.map((k) => OPTIONS[k]);
-}
-
-export function sortOption(key: SortKey): SortOption {
-  return OPTIONS[key];
-}
+const SORT_KEYS: readonly SortKey[] = ["manual", "todayPct", "price", "nameCode"];
 
 export function isSortKey(value: unknown): value is SortKey {
-  return typeof value === "string" && value in OPTIONS;
+  return typeof value === "string" && (SORT_KEYS as readonly string[]).includes(value);
 }
 
-/** 排序按鈕文字，如「今日漲跌 ↓」；手動排序不分方向、不帶箭頭。 */
-export function sortButtonLabel(pref: SortPref): string {
-  const label = OPTIONS[pref.key].shortLabel;
-  if (pref.key === "manual") return label;
-  return `${label} ${pref.dir === "desc" ? "↓" : "↑"}`;
+/** 點欄位標題的下一個排序狀態：新欄位用首次方向（股票由小到大、
+ * 股價/漲跌幅由大到小），同欄位再點反方向，第三次回手動排序。 */
+export function nextSortPref(pref: SortPref, key: Exclude<SortKey, "manual">): SortPref {
+  const firstDir: SortDir = key === "nameCode" ? "asc" : "desc";
+  if (pref.key !== key) return { key, dir: firstDir };
+  if (pref.dir === firstDir) return { key, dir: firstDir === "asc" ? "desc" : "asc" };
+  return DEFAULT_SORT_PREF;
 }
 
 /** 各排序的數值；資料缺失回傳 null（不論方向都排最後）。 */
-function sortValue(stock: StockRow, key: SortKey): number | null {
-  const quote = stock.quote;
+function sortValue(stock: SortableRow, key: SortKey): number | null {
   switch (key) {
     case "todayPct":
-      return quote?.changePct ?? null;
-    case "todayImpact":
-      // 期貨今日影響 = 口數 × 點數變化 × 乘數（pointValue；台指期
-      // 200、股票期貨依規格），取絕對值排序。
-      return stock.shares != null && quote?.change != null
-        ? Math.abs(stock.shares * quote.change * stockPointValue(stock))
-        : null;
-    case "marketValue":
-      // 期貨保證金未知、無市值，排最後（null）。
-      return stock.shares != null && quote && !isFutureInstrument(stock.instrumentType)
-        ? stock.shares * quote.price
-        : null;
-    case "trend30": {
-      const spark = quote?.spark ?? [];
-      const first = spark[0];
-      const last = spark[spark.length - 1];
-      if (spark.length < 2 || first == null || last == null || first <= 0) return null;
-      return (last / first - 1) * 100;
-    }
-    case "pnlPct":
-      // 期貨以點數報酬率 × 多空方向排序（空單漲點為負報酬）。
-      return stock.costPrice != null && stock.costPrice > 0 && quote
-        ? (quote.price / stock.costPrice - 1) *
-            100 *
-            (isFutureInstrument(stock.instrumentType)
-              ? Math.sign(stock.shares ?? 0) || 1
-              : 1)
-        : null;
+      return stock.quote?.changePct ?? null;
     case "price":
-      return quote?.price ?? null;
+      return stock.quote?.price ?? null;
     default:
       return null;
   }
@@ -148,7 +53,7 @@ function sortValue(stock: StockRow, key: SortKey): number | null {
  * 依檢視排序回傳新陣列（不動原陣列）。同值或同缺失時維持手動順序（stable），
  * 資料缺失不論方向都排最後。名稱/代號以代號英數序為準。
  */
-export function sortStocks(stocks: StockRow[], pref: SortPref): StockRow[] {
+export function sortStocks<T extends SortableRow>(stocks: T[], pref: SortPref): T[] {
   if (pref.key === "manual") return stocks;
   const dirSign = pref.dir === "desc" ? -1 : 1;
   return stocks
