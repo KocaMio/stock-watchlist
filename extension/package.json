@@ -2,7 +2,7 @@
   "name": "stock-watchlist-extension",
   "private": true,
   "type": "module",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "scripts": {
     "build": "bun ./build.mjs",
     "typecheck": "bun x tsc --noEmit -p tsconfig.json",

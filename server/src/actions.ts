@@ -2,8 +2,8 @@
 // 即時行情（台股上市/上櫃股票、ETF 與台股指數以證交所 MIS 即時報價為
 // 主來源，批次查詢；歷史 K 線/30 日走勢、美股與 MIS 失敗備援用 Yahoo
 // Finance，櫃買指數歷史用櫃買中心官方資料；台指期近月即時報價用鉅亨網
-// 公開報價 API、股票期貨即時報價用期交所 MIS（失敗退期交所官方每日
-// 行情 CSV 最新日盤收盤）、期貨歷史日 K 用期交所官方每日行情下載，
+// 公開報價 API、股票期貨報價用期交所官方每日行情 CSV 最新日盤
+// 收盤、期貨歷史日 K 用期交所官方每日行情下載，
 // 見台指期/股票期貨段落）、
 // 產業分類用證交所
 // 33 類（上市 t187ap03_L＋上櫃 mopsfin_t187ap03_O，24 小時快取，
@@ -72,7 +72,7 @@ interface QuotePayload {
   bars: Bar[];
   // 報價來源：mis=證交所 MIS 即時報價、yahoo=Yahoo Finance、
   // tpex=櫃買中心官方指數資料、cnyes=鉅亨網公開報價（台指期）、
-  // taifex=期交所（股票期貨 MIS 即時報價或官方每日行情 CSV）。
+  // taifex=期交所（股票期貨官方每日行情 CSV 最新收盤）。
   // 舊快照可能沒有，讀取時視為 null。
   source?: "mis" | "yahoo" | "tpex" | "cnyes" | "taifex";
   // 台指期近月合約月份 yyyyMM（如 202612），依結算日（每月第三個
@@ -786,10 +786,9 @@ function quoteStaleMs(item: { symbol: string; code: string }): number {
     return futuresSessionAt(Date.now()) ? 4_000 : 60_000;
   }
   if (isStockFuturesSymbol(item.symbol)) {
-    // 股票期貨：期交所 MIS 盤中 4 秒（共用快取＋失敗退避保護）；
-    // MIS 退避中走官方 CSV 最新收盤，60 秒即可。
-    if (Date.now() < taifexMisBackoffUntil) return 60_000;
-    return futuresSessionAt(Date.now()) ? 4_000 : 60_000;
+    // 股票期貨：server 只走期交所官方每日行情 CSV 最新收盤，
+    // 60 秒刷新即可，不做盤中即時嘗試。
+    return 60_000;
   }
   if (!twIntradayNow()) return 60_000;
   if (lastMisMarketState === "holiday") return 60_000;
@@ -1016,7 +1015,7 @@ function intradayHasGap(
  * （開盤日未開盤線圖為空，昨天的線今天不顯示）。
  */
 function intradayBackfillDue(payload: QuotePayload): boolean {
-  // 股票期貨分時只有 MIS 快照累積、無外部補齊來源，不排程修復。
+  // 股票期貨 server 無分時來源、無外部補齊來源，不排程修復。
   if (isStockFuturesSymbol(payload.symbol)) return false;
   if (isTxSymbol(payload.symbol)) {
     // 台指期分時由鉅亨 5 分 K 補齊（fetchTxQuote 內處理）：目前盤/
@@ -1061,7 +1060,7 @@ async function maybeBackfillIntraday(
   signal: AbortSignal,
 ): Promise<QuotePayload> {
   // 期貨不走 Yahoo 分時補齊（Yahoo 無台指期/股票期貨），各自的
-  // fetch 路徑已處理（台指期鉅亨 5 分 K、股票期貨 MIS 快照累積）。
+  // fetch 路徑已處理（台指期鉅亨 5 分 K；股票期貨只保留既有分時點）。
   if (isFuturesSymbol(payload.symbol)) return payload;
   if (!intradayBackfillDue(payload)) return payload;
   const fetched = await fetchYahooIntraday(payload.symbol, signal).catch(() => null);
@@ -1087,7 +1086,7 @@ async function fetchQuoteWithMis(
 ): Promise<QuotePayload> {
   // 台指期近月走自己的來源（鉅亨即時報價＋期交所歷史），不進 MIS/Yahoo。
   if (isTxSymbol(item.symbol)) return fetchTxQuote(existing, signal, opts);
-  // 股票期貨走期交所 MIS 即時報價（失敗退官方每日行情 CSV 最新收盤）。
+  // 股票期貨只走期交所官方每日行情 CSV 最新收盤。
   if (isStockFuturesSymbol(item.symbol)) {
     return fetchStockFuturesQuote(item, existing, signal, opts);
   }
@@ -1200,9 +1199,10 @@ async function fetchQuoteWithMis(
 //   近月連續，含現價/漲跌/開高低/參考價/成交量（口）/報價時間），
 //   夜盤實測報價時間落後牆鐘約 15–60 秒（負載平衡快照偶爾倒退，
 //   組裝時以報價時間/量/高低只進不退保護）；5 分 K 同來源補分時。
-// - 期交所行情資訊網（mis.taifex.com.tw）是官方即時來源，但從本
-//   server 連線實測回 Cloudflare 520／逾時，無法使用；期交所
-//   OpenAPI（DailyMarketReportFut）只有前一交易日收盤後資料，
+// - 期交所行情資訊網是官方即時來源，但從本 server 連線實測回
+//   Cloudflare 520／逾時，無法使用（server 不再嘗試該站，避免
+//   排程路徑反覆觸發外部請求批准）；期交所 OpenAPI
+//   （DailyMarketReportFut）只有前一交易日收盤後資料，
 //   不適合盤中。歷史日 K 改用期交所官方每日行情下載 CSV
 //   （www.taifex.com.tw/cht/3/futDataDown，Big5、一次約一個月），
 //   取一般交易時段（日盤）近月合約組 K 線/近 20 日；盤中今日 bar
@@ -1758,13 +1758,14 @@ async function fetchTxQuote(
 // - 標的清單：期交所保證金一覽表（股票類，bq888.taifex.com.tw），
 //   每日快取抓取解析；抓不到用內嵌清單（2026-12-15 抓取，僅期貨
 //   列、不含選擇權列）保底，搜尋/解析不中斷。
-// - 即時報價：鉅亨只有指數期貨（股票期貨回 404），改走期交所行情
-//   資訊網 MIS（mis.taifex.com.tw getQuoteList）。該站從本 server
-//   連線曾回 Cloudflare 520／逾時，可能被擋：失敗時退期交所官方
-//   每日行情 CSV 最新日盤 bar 當報價（price=收盤、prevClose=前一
-//   交易日收盤、quoteTime=該日 13:45 台北、source="taifex"），
-//   不假造即時。MIS 成功時 source 同樣是 "taifex"，分時點依盤別
-//   累積（比照台指期）。
+// - 報價：鉅亨只有指數期貨（股票期貨回 404）；期交所行情資訊網
+//   從本 server 連線回 Cloudflare 520／逾時且每次嘗試都會觸發
+//   使用者批准請求（分時累積排程每 5 分鐘刷新時洗版），故 server
+//   不再嘗試該站，只走期交所官方每日行情 CSV 最新日盤 bar 當
+//   報價（price=收盤、prevClose=前一交易日收盤、quoteTime=該日
+//   13:45 台北、source="taifex"），不假造即時；既有分時累積點
+//   保留、不新增假造點。即時股票期貨由 extension 在使用者
+//   Chrome 本機直連，不經 server。
 // - 歷史日 K：期交所官方每日行情 CSV（fetchFuturesHistory，
 //   commodity=股票期貨代碼）。
 // ---------------------------------------------------------------------------
@@ -2127,216 +2128,12 @@ function stockFuturesDirectoryEntries(
   });
 }
 
-interface TaifexMisQuote {
-  price: number;
-  refPrice: number; // 參考價（漲跌基準）
-  open: number | null;
-  high: number | null;
-  low: number | null;
-  volumeLots: number | null; // 成交量（口）
-  quoteTime: number; // epoch ms
-  contractMonth: string | null; // yyyyMM（DispCName 尾碼推算）
-}
-
-// 期交所 MIS 流量保護＋共用快取：逐契約快取 4 秒（client 盤中
-// 5 秒輪詢，每輪拿到新快照；多畫面共用同一份），失敗指數退避
-// （30 秒起、上限 5 分鐘），退避期間走官方 CSV 最新收盤、刷新
-// 節奏降回 60 秒（見 quoteStaleMs），不硬打可能被擋的來源。
-const TAIFEX_MIS_CACHE_MS = 4_000;
-const taifexMisCache = new Map<string, { quote: TaifexMisQuote; at: number }>();
-const taifexMisInFlight = new Map<string, Promise<TaifexMisQuote>>();
-let taifexMisBackoffUntil = 0;
-let taifexMisFailCount = 0;
-// 股票期貨 KindID 未知：依序試 "1","2","3"，成功者快取下來，
-// 之後只試該值（換盤別 MarketType 仍依目前盤別先試對應值）。
-let taifexMisKindId: string | null = null;
-
-/** DispCName 尾碼 → 合約月份 yyyyMM（台積電期貨2612 → 202612；
- * 若尾碼已是 6 位 yyyyMM 直接用）。 */
-function contractMonthFromDispName(dispName: string): string | null {
-  const m = dispName.replace(/\s+/g, "").match(/(\d{4}|\d{6})$/);
-  if (!m?.[1]) return null;
-  return m[1].length === 6 ? m[1] : `20${m[1]}`;
-}
-
-/** MIS CTime 解析：可能是 "HH:mm:ss"、含日期字串或 epoch 秒/ms；
- * 只有時刻時以盤別起始日組裝（夜盤凌晨時刻屬次日）。 */
-function parseTaifexMisTime(raw: string | undefined, session: FuturesSession): number {
-  const text = (raw ?? "").trim();
-  if (/^\d{10,13}$/.test(text)) {
-    const n = Number(text);
-    return text.length === 10 ? n * 1000 : n;
-  }
-  const dateTime = text.match(
-    /(\d{4})[/-](\d{2})[/-](\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?/,
-  );
-  if (dateTime) {
-    const [, y, mo, d, h, mi, sec] = dateTime;
-    return new Date(
-      `${y}-${mo}-${d}T${h}:${mi}:${sec ?? "00"}+08:00`,
-    ).getTime();
-  }
-  const timeOnly = text.match(/(\d{1,2}):(\d{2})(?::(\d{2}))?/);
-  if (timeOnly) {
-    const minutes = Number(timeOnly[1]) * 60 + Number(timeOnly[2]);
-    const seconds = Number(timeOnly[3] ?? 0);
-    // 夜盤跨午夜：凌晨時刻（<05:00）是起始日的次日。
-    const date =
-      session.kind === "night" && minutes < 5 * 60
-        ? isoAddDays(session.startDate, 1)
-        : session.startDate;
-    return zonedEpochMs(date, minutes, "Asia/Taipei") + seconds * 1000;
-  }
-  return Date.now();
-}
-
-async function fetchTaifexMisQuoteOnce(
-  contract: StockFuturesContract,
-  marketType: string,
-  kindId: string,
-  signal: AbortSignal,
-): Promise<TaifexMisQuote | null> {
-  const res = await fetchWithTimeout(
-    "https://mis.taifex.com.tw/futures/api/getQuoteList",
-    signal,
-    6_000,
-    {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "User-Agent": CNYES_HEADERS["User-Agent"],
-        Referer: "https://mis.taifex.com.tw/futures/",
-        Accept: "application/json",
-      },
-      body: JSON.stringify({
-        MarketType: marketType,
-        SymbolType: "F",
-        KindID: kindId,
-        CID: contract.code,
-        ExpireMonth: "",
-        RowSize: "全部",
-        PageNo: "",
-        SortColumn: "",
-        AscDesc: "A",
-      }),
-    },
-  );
-  if (!res.ok) throw new Error(`期交所 MIS 回應 ${res.status}`);
-  const json = (await res.json()) as {
-    RtData?: { QuoteList?: Array<Record<string, string | undefined>> };
-  };
-  const rows = (json.RtData?.QuoteList ?? []).filter((row) =>
-    (row.DispCName ?? "").replace(/\s+/g, "").startsWith(contract.name),
-  );
-  if (rows.length === 0) return null;
-  const nowMs = Date.now();
-  const session =
-    futuresSessionAt(nowMs) ?? lastFuturesSession(nowMs) ?? nextFuturesSession(nowMs);
-  const front = session ? frontContractMonth(session.tradingDate) : "";
-  // 選近月列：合約月份等於近月者優先，否則取不早於近月的最小月份，
-  // 再否則取最小月份（DispCName 無尾碼時取第一列）。
-  const withMonth = rows.map((row) => ({
-    row,
-    month: contractMonthFromDispName(row.DispCName ?? ""),
-  }));
-  const sorted = withMonth
-    .slice()
-    .sort((a, b) => (a.month ?? "999999").localeCompare(b.month ?? "999999"));
-  const picked =
-    sorted.find((r) => r.month === front) ??
-    sorted.find((r) => r.month != null && r.month >= front) ??
-    sorted[0];
-  if (!picked) return null;
-  const row = picked.row;
-  const num = (key: string): number | null => {
-    const n = Number((row[key] ?? "").replace(/,/g, "").trim());
-    return Number.isFinite(n) && n > 0 ? n : null;
-  };
-  const bid = num("CBidPrice1");
-  const ask = num("CAskPrice1");
-  const refPrice = num("CRefPrice");
-  const price =
-    num("CLastPrice") ??
-    (bid != null && ask != null ? (bid + ask) / 2 : null) ??
-    refPrice;
-  if (price == null) return null;
-  const diff = Number((row.CDiff ?? "").replace(/,/g, "").trim());
-  const ref = refPrice ?? (Number.isFinite(diff) ? price - diff : null);
-  if (ref == null || ref <= 0) return null;
-  const volumeRaw = Number((row.CTotalVolume ?? "").replace(/,/g, "").trim());
-  return {
-    price,
-    refPrice: ref,
-    open: num("COpenPrice"),
-    high: num("CHighPrice"),
-    low: num("CLowPrice"),
-    volumeLots: Number.isFinite(volumeRaw) && volumeRaw >= 0 ? volumeRaw : null,
-    quoteTime: session
-      ? parseTaifexMisTime(row.CTime, session)
-      : Date.now(),
-    contractMonth: picked.month,
-  };
-}
-
 /**
- * 期交所 MIS 股票期貨即時報價：MarketType 日盤 "0"、夜盤推測 "1"，
- * 依目前盤別先試對應值、無資料再試另一個；KindID 依序試
- * "1","2","3" 並快取成功者。連線層失敗（520/逾時等，可能被擋）
- * 直接 throw 讓呼叫端退官方 CSV，不逐組合重試硬打。
- */
-async function getTaifexMisQuote(
-  contract: StockFuturesContract,
-  signal: AbortSignal,
-): Promise<TaifexMisQuote> {
-  const cached = taifexMisCache.get(contract.code);
-  if (cached && Date.now() - cached.at < TAIFEX_MIS_CACHE_MS) return cached.quote;
-  if (Date.now() < taifexMisBackoffUntil) {
-    throw new Error("期交所 MIS 暫時無法取得（退避中）");
-  }
-  const inFlight = taifexMisInFlight.get(contract.code);
-  if (inFlight) return inFlight;
-  const task = (async (): Promise<TaifexMisQuote> => {
-    try {
-      const nowMs = Date.now();
-      const session = futuresSessionAt(nowMs) ?? lastFuturesSession(nowMs);
-      const marketTypes = session?.kind === "night" ? ["1", "0"] : ["0", "1"];
-      const kindIds = taifexMisKindId ? [taifexMisKindId] : ["1", "2", "3"];
-      for (const marketType of marketTypes) {
-        for (const kindId of kindIds) {
-          const quote = await fetchTaifexMisQuoteOnce(
-            contract,
-            marketType,
-            kindId,
-            signal,
-          );
-          if (quote) {
-            taifexMisKindId = kindId;
-            taifexMisCache.set(contract.code, { quote, at: Date.now() });
-            taifexMisFailCount = 0;
-            return quote;
-          }
-        }
-      }
-      throw new Error(`期交所 MIS 查無 ${contract.name} 報價`);
-    } catch (err) {
-      taifexMisFailCount += 1;
-      taifexMisBackoffUntil =
-        Date.now() + Math.min(300_000, 30_000 * 2 ** (taifexMisFailCount - 1));
-      throw err;
-    } finally {
-      taifexMisInFlight.delete(contract.code);
-    }
-  })();
-  taifexMisInFlight.set(contract.code, task);
-  return task;
-}
-
-/**
- * 股票期貨近月報價組裝：期交所 MIS 即時報價（現價/參考價/當盤
- * 開高低/量）＋當盤分時快照累積＋期交所官方日 K 歷史（缺日/太舊
- * 才重抓）。MIS 失敗（可能被擋）退官方每日行情 CSV 最新日盤 bar
- * 當報價，不假造即時；既有快照比 CSV 最新收盤新（先前 MIS 成功
- * 過）時保留既有快照不倒退。
+ * 股票期貨近月報價組裝：只走期交所官方每日行情 CSV——最新日盤
+ * bar 當報價（收盤價、quoteTime 標該日 13:45 台北、source=
+ * "taifex"），歷史日 K 缺日/太舊才重抓。不假造即時；既有分時
+ * 累積點保留、不新增。server 不嘗試期交所行情資訊網即時報價
+ * （連不上且會在排程路徑反覆觸發使用者批准請求）。
  */
 async function fetchStockFuturesQuote(
   item: { symbol: string; code: string },
@@ -2344,7 +2141,7 @@ async function fetchStockFuturesQuote(
   signal: AbortSignal,
   opts?: { backfillIntraday?: boolean },
 ): Promise<QuotePayload> {
-  void opts; // 股票期貨分時無外部補齊來源，累積在下方組裝時處理。
+  void opts; // 股票期貨無分時補齊來源，既有累積點在下方保留。
   const commodity = item.symbol.replace(/\.TAIFEX$/, "");
   const contract: StockFuturesContract = stockFuturesByCode(commodity) ?? {
     code: commodity,
@@ -2354,10 +2151,8 @@ async function fetchStockFuturesQuote(
   };
   const nowMs = Date.now();
   const todayIso = taipeiDateFmt.format(new Date(nowMs));
-  const misQuote = await getTaifexMisQuote(contract, signal).catch(() => null);
-
   // 歷史日 K：缺日/太舊/今日日盤收盤後官方尚未公布時重抓 CSV；
-  // MIS 失敗且無歷史時必抓（fallback 報價就靠它）。
+  // 無歷史時必抓（報價就靠最新一根 bar）。
   let bars = existing?.bars ?? [];
   let historyDate = existing?.historyDate;
   let historyRetryAfter = existing?.historyRetryAfter;
@@ -2377,13 +2172,11 @@ async function fetchStockFuturesQuote(
         hasWeekdayBetween(lastBar.date, todayIso) &&
         historyDate !== todayIso) ||
       todayBarMissing ||
-      (misQuote == null && bars.length === 0));
-  let barsRefreshed = false;
+      bars.length === 0);
   if (historyDue) {
     const fresh = await fetchFuturesHistory(commodity, signal).catch(() => null);
     if (fresh) {
       bars = fresh;
-      barsRefreshed = true;
       historyDate = todayIso;
       const freshLast = bars[bars.length - 1];
       historyRetryAfter =
@@ -2400,124 +2193,14 @@ async function fetchStockFuturesQuote(
   const week52High = closes.length > 0 ? Math.max(...closes) : null;
   const week52Low = closes.length > 0 ? Math.min(...closes) : null;
 
-  if (misQuote) {
-    const session = relevantFuturesSession(nowMs, misQuote.quoteTime);
-    const inSession = nowMs >= session.startEpoch && nowMs <= session.endEpoch;
-    // 同一盤舊快照保護：MIS 快照偶爾倒退，現價不退回舊值，
-    // 高/低/量只進不退（比照台指期鉅亨組裝）。
-    const sameSessionExisting =
-      existing?.intraday?.startEpoch === session.startEpoch ? existing : undefined;
-    const quoteIsOlder =
-      sameSessionExisting != null &&
-      misQuote.quoteTime < sameSessionExisting.quoteTime - 5_000;
-    const price = quoteIsOlder ? sameSessionExisting.price : misQuote.price;
-    const quoteTime = quoteIsOlder
-      ? sameSessionExisting.quoteTime
-      : misQuote.quoteTime;
-    const dayHigh =
-      misQuote.high != null && sameSessionExisting?.dayHigh != null
-        ? Math.max(misQuote.high, sameSessionExisting.dayHigh)
-        : (misQuote.high ?? sameSessionExisting?.dayHigh ?? null);
-    const dayLow =
-      misQuote.low != null && sameSessionExisting?.dayLow != null
-        ? Math.min(misQuote.low, sameSessionExisting.dayLow)
-        : (misQuote.low ?? sameSessionExisting?.dayLow ?? null);
-    const volume =
-      misQuote.volumeLots != null && sameSessionExisting?.volume != null
-        ? Math.max(misQuote.volumeLots, sameSessionExisting.volume)
-        : (misQuote.volumeLots ?? sameSessionExisting?.volume ?? null);
-    // 當盤分時累積：盤中用抓取時刻記點，收盤後用報價時間補最後
-    // 一點（比照台指期）。
-    let series: IntradaySeries =
-      existing?.intraday?.startEpoch === session.startEpoch
-        ? existing.intraday
-        : {
-            date: session.startDate,
-            points: [],
-            sessionLabel: session.label,
-            startEpoch: session.startEpoch,
-            endEpoch: session.endEpoch,
-          };
-    if (misQuote.quoteTime >= session.startEpoch - 30 * 60_000 && !quoteIsOlder) {
-      const pointTs = inSession ? nowMs : Math.min(misQuote.quoteTime, session.endEpoch);
-      if (pointTs >= session.startEpoch) {
-        series = {
-          ...series,
-          points: normalizeIntradayPoints(
-            [...series.points, [pointTs, misQuote.price] as [number, number]],
-            session.startDate,
-            TW_SESSION,
-            { startEpoch: session.startEpoch, endEpoch: session.endEpoch },
-          ),
-        };
-      }
-    }
-    const firstPoint = series.points[0];
-    const dayOpen =
-      misQuote.open ??
-      (firstPoint && firstPoint[0] <= session.startEpoch + 10 * 60_000
-        ? firstPoint[1]
-        : (sameSessionExisting?.dayOpen ?? null));
-    // 日盤進行中：今日 bar 以當盤報價疊加；夜盤不覆寫日盤 bar。
-    if (session.kind === "day") {
-      const todayBar: Bar = {
-        date: session.startDate,
-        open: dayOpen,
-        high: dayHigh,
-        low: dayLow,
-        close: price,
-        volume,
-      };
-      const last = bars[bars.length - 1];
-      if (last && last.date === session.startDate) {
-        if (inSession) bars = [...bars.slice(0, -1), todayBar];
-      } else if (!last || session.startDate > last.date) {
-        bars = [...bars, todayBar].slice(-90);
-      }
-    }
-    return {
-      symbol: item.symbol,
-      exchange: "TAIFEX",
-      currency: "TWD",
-      instrumentType: "FUTURE",
-      price,
-      prevClose: misQuote.refPrice,
-      dayOpen,
-      dayHigh,
-      dayLow,
-      volume,
-      week52High: week52High ?? existing?.week52High ?? null,
-      week52Low: week52Low ?? existing?.week52Low ?? null,
-      marketCap: null,
-      quoteTime,
-      bars,
-      source: "taifex",
-      trialPrice: null,
-      contractMonth:
-        misQuote.contractMonth ?? frontContractMonth(session.tradingDate),
-      historyDate,
-      historyRetryAfter,
-      intraday: series,
-      intradayFetchedAt: existing?.intradayFetchedAt,
-    };
-  }
-
-  // MIS 不可用：官方每日行情 CSV 最新日盤 bar 當報價（收盤價、
-  // 報價時間標該日 13:45），不假造即時。
+  // 官方每日行情 CSV 最新日盤 bar 當報價（收盤價、報價時間標
+  // 該日 13:45 台北），不假造即時。
   const last = bars[bars.length - 1];
   const prev = bars[bars.length - 2];
   if (!last || last.close == null) {
     throw new Error(`${contract.name}報價暫時無法取得`);
   }
   const fallbackQuoteTime = zonedEpochMs(last.date, 13 * 60 + 45, "Asia/Taipei");
-  if (existing && existing.quoteTime > fallbackQuoteTime) {
-    // 先前 MIS 成功過的快照比 CSV 收盤新：不倒退。歷史有更新才
-    // 合併回存，否則 throw 保留舊快照與其抓取時間。
-    if (barsRefreshed) {
-      return { ...existing, bars, historyDate, historyRetryAfter };
-    }
-    throw new Error(`${contract.name}即時報價暫時無法取得`);
-  }
   return {
     symbol: item.symbol,
     exchange: "TAIFEX",
@@ -2539,7 +2222,7 @@ async function fetchStockFuturesQuote(
     contractMonth: frontContractMonth(last.date),
     historyDate,
     historyRetryAfter,
-    // 分時保留既有累積點（真實 MIS 點）；沒有就不假造。
+    // 分時保留既有累積點；沒有就不假造。
     intraday: existing?.intraday,
     intradayFetchedAt: existing?.intradayFetchedAt,
   };
@@ -2746,7 +2429,7 @@ function normalizeSymbolInput(raw: string): string {
 /**
  * 台指期近月的加入代號：WTX& 是期貨商看盤軟體的連續合約代號、
  * TX 是期交所契約代碼、TXF/TXF1! 是 TradingView 代號，也認中文
- * 「台指期」。TX/TXF 與美股同名代號衝突時以台指期優先（使用者的
+ * 「台指期」。TX/TXF 與美股同名代號衝突時以台指期優先（Mio 的
  * 使用情境就是台指期）；其他期貨（小台 MTX、微台 TMF 等）尚未支援。
  */
 const TX_ALIASES = new Set([
@@ -2790,7 +2473,7 @@ function isOtherFuturesAlias(input: string): boolean {
  * （NVDA、BRK.B → BRK-B）、指數代號（^TWII、^GSPC）、台指期近月
  * （WTX&、TX、台指期）、股票期貨近月（WCDF&、CDF、CDF1!、
  * 台積電期貨）。台股/美股/指數向 Yahoo 驗證、台指期向鉅亨報價
- * 驗證、股票期貨向期交所 MIS/官方 CSV 驗證，查不到回傳 null。
+ * 驗證、股票期貨向期交所官方 CSV 驗證，查不到回傳 null。
  */
 function isSupportedSymbolFormat(input: string): boolean {
   return (
@@ -2844,7 +2527,7 @@ async function resolveInput(raw: string, signal: AbortSignal): Promise<ResolvedS
   }
 
   // 股票期貨近月（WCDF&/WCDF/CDF/CDF1!/台積電期貨/台積電期）：
-  // 期交所 MIS/官方 CSV 報價驗證，查不到不存。放在美股 ticker
+  // 期交所官方 CSV 報價驗證，查不到不存。放在美股 ticker
   // 之前，代碼與美股同名時以股票期貨優先（比照台指期 TX）。
   if (/^(?:W[A-Z]{3}&?|[A-Z]{3}1?!|TAIFEX:[A-Z]{3}1?!|[A-Z]{3})$/.test(input) || /[\u4e00-\u9fff]/.test(input)) {
     const contracts = await loadStockFutures().catch(
@@ -3055,7 +2738,7 @@ function refreshChips(ctx: Ctx, items: ItemRow[], onlyItems = false) {
 // 單一來源失敗保留該來源舊對照，全部失敗保留舊快取、不擋報價。
 // ETF/指數/美股不在公司基本資料裡，讀取時歸「ETF／其他」。
 // 用途：選股資訊列、詳情頁與 widget title 的產業名稱文字（2026-12-14
-// 晚覺得代表物件不像，3D 載具配件與大 widget 徽章已拿掉）。
+// 晚 Mio 覺得代表物件不像，3D 載具配件與大 widget 徽章已拿掉）。
 // ---------------------------------------------------------------------------
 
 /** 證交所產業別代碼 → 類別名稱（33 類＋上櫃獨有的文化創意/農業科技/電子商務＋存託憑證）。 */
@@ -3986,7 +3669,7 @@ interface NewsCachePayload {
   // 焦點快訊（CMoney 研究員）快取，與 RSS 共用 news_cache 單列；
   // 兩邊刷新時互相保留對方欄位，不覆寫。
   focus?: FocusCache;
-  // 快訊快取（公開版 stub，見 jin10.ts），同樣互相保留不覆寫。
+  // 金十快訊快取（抓取邏輯在 jin10.ts），同樣互相保留不覆寫。
   jin10?: Jin10Cache;
 }
 
@@ -4304,10 +3987,10 @@ const jin10ResponseSchema = z.object({
 type Jin10ResponseOut = z.infer<typeof jin10ResponseSchema>;
 
 /**
- * 取得快訊（公開版 stub 回空清單）：快取 3 分鐘內直接回傳；過期（或 force 下拉刷新）才抓
- * （公開版 stub）。失敗指數退避（30 秒起、上限 5 分鐘）並
+ * 取得金十快訊：快取 3 分鐘內直接回傳；過期（或 force 下拉刷新）才抓
+ * （抓取邏輯在 jin10.ts）。失敗指數退避（30 秒起、上限 5 分鐘）並
  * 保留舊快取顯示先前內容；寫回時保留 RSS 與焦點快訊欄位不覆寫。
- * 只在開啟該分類/下拉時呼叫，不排程背景抓。
+ * 只在開啟金十分類/下拉時呼叫，不排程背景抓。
  */
 async function buildJin10Response(ctx: Ctx, force: boolean): Promise<Jin10ResponseOut> {
   const db = ctx.db<typeof schema>();
@@ -5041,7 +4724,7 @@ export const Actions = {
 
   listTabItems: defineAction({
     description:
-      "列出某分頁的全部股票與報價快照（立即回傳、不等外部抓取；stale=true 表示快照已過期（台股/期貨盤中 4 秒、其餘 60 秒），client 應背景呼叫 refreshTabQuotes（force=false）更新）。",
+      "列出某分頁的全部股票與報價快照（立即回傳、不等外部抓取；stale=true 表示快照已過期（台股/台指期盤中 4 秒、股票期貨與其餘 60 秒），client 應背景呼叫 refreshTabQuotes（force=false）更新）。",
     request: z.object({ tabId: z.number().int() }),
     response: z.object({
       tab: tabSchema.nullable(),
@@ -5073,7 +4756,7 @@ export const Actions = {
 
   refreshTabQuotes: defineAction({
     description:
-      "重新抓取某分頁股票的最新報價。force=true（預設，下拉刷新）全部重抓；force=false（盤中每 5 秒自動更新）只抓已過期的檔（台股/期貨盤中門檻 4 秒、美股與非盤中 60 秒，失敗退避中的檔跳過）。",
+      "重新抓取某分頁股票的最新報價。force=true（預設，下拉刷新）全部重抓；force=false（盤中每 5 秒自動更新）只抓已過期的檔（台股/台指期盤中門檻 4 秒、股票期貨/美股與非盤中 60 秒，失敗退避中的檔跳過）。",
     request: z.object({ tabId: z.number().int(), force: z.boolean().optional() }),
     response: z.object({
       items: z.array(itemRowSchema),
@@ -5248,7 +4931,7 @@ export const Actions = {
 
   refreshStockQuote: defineAction({
     description:
-      "重新抓取單一分頁項目的最新報價（詳情頁背景更新用）。force=false 只在快照過期時抓（台股/期貨盤中門檻 4 秒、其餘 60 秒）；預設強制抓。",
+      "重新抓取單一分頁項目的最新報價（詳情頁背景更新用）。force=false 只在快照過期時抓（台股/台指期盤中門檻 4 秒、股票期貨與其餘 60 秒）；預設強制抓。",
     request: z.object({ itemId: z.number().int(), force: z.boolean().optional() }),
     response: okResponse,
     async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
@@ -5602,7 +5285,7 @@ export const Actions = {
 
   getJin10News: defineAction({
     description:
-      "取得快訊（公開版 stub 固定回空清單）。",
+      "取得金十快訊（金十數據即時快訊，繁體）：快取 3 分鐘，開啟分類時過期才抓，force=true 下拉刷新重抓；合併累積最近 80 則，重要快訊標記 important，抓取失敗退避並回傳舊快取與錯誤。",
     request: z.object({ force: z.boolean().default(false) }),
     response: jin10ResponseSchema,
     async handler(ctx, args): Promise<Jin10ResponseOut> {
@@ -5712,7 +5395,7 @@ export const Actions = {
 
   accumulateIntraday: defineAction({
     description:
-      "盤中定時累積分時線：台股/美股/期貨（台指期與股票期貨，日盤與夜盤）交易時段內每 5 分鐘由排程呼叫，刷新所有分頁股票報價並累積當日分時點（沒開 app 也能從開盤累積，盤中開啟即有完整今日線）；非交易時段只修復分時有缺口的股票（Yahoo/鉅亨分時補齊，收盤後把當日缺段補滿），無缺口直接略過。",
+      "盤中定時累積分時線：台股/美股/期貨（台指期日盤與夜盤；股票期貨只刷新期交所官方 CSV 最新收盤、不累積分時）交易時段內每 5 分鐘由排程呼叫，刷新所有分頁股票報價並累積當日分時點（沒開 app 也能從開盤累積，盤中開啟即有完整今日線）；非交易時段只修復分時有缺口的股票（Yahoo/鉅亨分時補齊，收盤後把當日缺段補滿），無缺口直接略過。",
     request: z.object({}),
     response: z.object({ ok: z.literal(true), refreshed: z.number() }),
     async handler(ctx): Promise<{ ok: true; refreshed: number }> {
