@@ -1167,12 +1167,13 @@ function AddStockBar({ tab }: { tab: TabInfo }) {
           // 中文名稱輸入按 Enter：有候選就加入第一候選，不走代號驗證報錯
           // （台指期等期貨別名除外，照原流程）。
           const rawValue = code.trim();
+          const firstSuggestion = suggestions[0];
           if (
             /[\u4e00-\u9fff]/.test(rawValue) &&
             !["台指期", "台指期近月"].includes(rawValue) &&
-            suggestions.length > 0
+            firstSuggestion
           ) {
-            add.mutate(suggestions[0].code);
+            add.mutate(firstSuggestion.code);
             return;
           }
           const value = code.trim();

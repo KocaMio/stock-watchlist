@@ -3850,13 +3850,18 @@ function editDistanceWithin(a: string, b: string, max: number): boolean {
     const cur = [i];
     let rowMin = i;
     for (let j = 1; j <= b.length; j++) {
-      cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
-      rowMin = Math.min(rowMin, cur[j]);
+      const cost = Math.min(
+        (prev[j] ?? Number.POSITIVE_INFINITY) + 1,
+        (cur[j - 1] ?? Number.POSITIVE_INFINITY) + 1,
+        (prev[j - 1] ?? Number.POSITIVE_INFINITY) + (a[i - 1] === b[j - 1] ? 0 : 1),
+      );
+      cur[j] = cost;
+      rowMin = Math.min(rowMin, cost);
     }
     if (rowMin > max) return false;
     prev = cur;
   }
-  return prev[b.length] <= max;
+  return (prev[b.length] ?? Number.POSITIVE_INFINITY) <= max;
 }
 
 /** 模糊比對排序：代號 > 名稱開頭 > 別名（全名/英文簡稱）> 包含 > 子序列。 */
