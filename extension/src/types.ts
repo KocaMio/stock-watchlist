@@ -59,7 +59,7 @@ export interface QuotePayload {
   marketCap: number | null;
   quoteTime: number;
   bars: Bar[];
-  source?: "mis" | "yahoo" | "tpex" | "cnyes";
+  source?: "mis" | "yahoo" | "tpex" | "cnyes" | "taifex";
   trialPrice?: number | null;
   contractMonth?: string;
   historyDate?: string;
@@ -82,9 +82,22 @@ export interface IndustryCache {
 export interface DirectoryEntry {
   code: string;
   name: string;
-  market: "上市" | "上櫃";
-  kind: "股票" | "ETF";
+  market: "上市" | "上櫃" | "期交所";
+  kind: "股票" | "ETF" | "期貨";
   aliases: string[];
+}
+
+/** 股票期貨標的（期交所保證金一覽表）：code 如 CDF，underlying 如 2330。 */
+export interface StockFuture {
+  code: string;
+  underlying: string;
+  name: string;
+  fullName: string;
+}
+
+export interface StockFuturesCache {
+  entries: StockFuture[];
+  fetchedAt: number;
 }
 
 export interface DirectoryCache {
@@ -102,6 +115,8 @@ export interface ExtensionState {
   industry: IndustryCache | null;
   /** 股票名稱搜尋目錄快取（舊版狀態沒有此欄）。 */
   directory?: DirectoryCache | null;
+  /** 股票期貨標的清單快取（舊版狀態沒有此欄）。 */
+  stockFutures?: StockFuturesCache | null;
 }
 
 export interface RefreshStatus {

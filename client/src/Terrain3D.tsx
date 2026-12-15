@@ -36,6 +36,7 @@ import { MODEL_DATA_B64 } from "./modelsData";
 import { IntradaySparkline } from "./charts";
 import {
 computePnl,
+contractMonthLabel,
 dayPaletteAt,
 fmtInt,
 fmtPct,
@@ -44,6 +45,7 @@ fmtQuoteChange,
 fmtQuotePrice,
 fmtSignedInt,
 seaAirColorAt,
+stockPointValue,
 trendClass,
 unitLabel,
 verticalRangeFor,
@@ -3173,7 +3175,7 @@ export function Terrain3D({
       totalPrevValue += s.shares * (s.quote.prevClose ?? s.quote.price);
     }
     if (totalPrevValue <= 0) return null;
-    const pointValue = selectedStock.instrumentType === "FUTURE" ? 200 : 1;
+    const pointValue = stockPointValue(selectedStock);
     return ((selectedStock.shares * selectedQuote.change * pointValue) / totalPrevValue) * 100;
   })();
   // 持股損益金額只在「顯示損益」開啟時計算/顯示。
@@ -3184,6 +3186,7 @@ export function Terrain3D({
           selectedStock.costPrice,
           selectedQuote?.price,
           selectedStock.instrumentType,
+          stockPointValue(selectedStock),
         )
       : null;
   // 今日高低點（未開盤時高低是上一盤，不顯示）。只顯示數字，
@@ -5051,9 +5054,20 @@ export function Terrain3D({
                 </button>
                 <span className="font-mono text-sm text-[var(--dim)]">
                   {selectedPlot.code}
-                  {selectedQuote?.contractMonth && (
-                    <> · TX {selectedQuote.contractMonth}</>
-                  )}
+                  {selectedStock &&
+                    contractMonthLabel(
+                      selectedStock.symbol,
+                      selectedQuote?.contractMonth,
+                    ) && (
+                      <>
+                        {" "}
+                        ·{" "}
+                        {contractMonthLabel(
+                          selectedStock.symbol,
+                          selectedQuote?.contractMonth,
+                        )}
+                      </>
+                    )}
                 </span>
                 <span className="text-xs text-[var(--dim)]">
                   {selectedStock?.instrumentType === "INDEX"
@@ -5077,7 +5091,7 @@ export function Terrain3D({
                 className={`whitespace-nowrap font-mono text-xl font-bold leading-tight ${trendClass(selectedQuote?.change)}`}
               >
                 {selectedQuote && selectedStock
-                  ? fmtQuotePrice(selectedQuote.price, selectedStock.instrumentType)
+                  ? fmtQuotePrice(selectedQuote.price, selectedStock.instrumentType, selectedStock.symbol)
                   : "—"}
                 {selectedStock && (
                   <span className="ml-1 align-middle text-[10px] font-normal text-[var(--dim)]">
@@ -5089,7 +5103,7 @@ export function Terrain3D({
                 className={`whitespace-nowrap font-mono text-sm ${trendClass(selectedQuote?.change)}`}
               >
                 {selectedQuote && selectedStock
-                  ? `${fmtQuoteChange(selectedQuote.change, selectedStock.instrumentType)} (${fmtPct(selectedQuote.changePct)})`
+                  ? `${fmtQuoteChange(selectedQuote.change, selectedStock.instrumentType, selectedStock.symbol)} (${fmtPct(selectedQuote.changePct)})`
                   : "尚無報價"}
               </div>
             </div>
@@ -5115,6 +5129,7 @@ export function Terrain3D({
                         {fmtQuotePrice(
                           dayRange.high,
                           selectedStock?.instrumentType ?? "EQUITY",
+                          selectedStock?.symbol,
                         )}
                       </span>
                     </div>
@@ -5124,6 +5139,7 @@ export function Terrain3D({
                         {fmtQuotePrice(
                           dayRange.low,
                           selectedStock?.instrumentType ?? "EQUITY",
+                          selectedStock?.symbol,
                         )}
                       </span>
                     </div>
@@ -5169,7 +5185,15 @@ export function Terrain3D({
                   </span>
                   <span>
                     進場{" "}
-                    <span className="text-[var(--text)]">{fmtInt(selectedStock.costPrice)} 點</span>
+                    <span className="text-[var(--text)]">
+                      {fmtQuotePrice(
+                        selectedStock.costPrice,
+                        selectedStock.instrumentType,
+                        selectedStock.symbol,
+                      )}{" "}
+                      點
+                    </span>
+                    <span>（{fmtInt(stockPointValue(selectedStock))} 元/點）</span>
                   </span>
                   <span className={trendClass(selectedPnl.pnl)}>
                     損益 {fmtSignedInt(selectedPnl.pnl)}

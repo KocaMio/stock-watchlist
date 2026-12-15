@@ -1,7 +1,7 @@
 // 檢視排序：只影響當下顯示順序，不改變保存的手動順序（tab_items.sort_order）。
 // 每個分頁各自記住排序方式與方向（localStorage），重開 app 保持。
 
-import { TX_POINT_VALUE, isFutureInstrument, type StockRow } from "./format";
+import { isFutureInstrument, stockPointValue, type StockRow } from "./format";
 
 export type SortKey =
   | "manual"
@@ -111,13 +111,10 @@ function sortValue(stock: StockRow, key: SortKey): number | null {
     case "todayPct":
       return quote?.changePct ?? null;
     case "todayImpact":
-      // 期貨今日影響 = 口數 × 點數變化 × 200 元/點（取絕對值排序）。
+      // 期貨今日影響 = 口數 × 點數變化 × 乘數（pointValue；台指期
+      // 200、股票期貨依規格），取絕對值排序。
       return stock.shares != null && quote?.change != null
-        ? Math.abs(
-            stock.shares *
-              quote.change *
-              (isFutureInstrument(stock.instrumentType) ? TX_POINT_VALUE : 1),
-          )
+        ? Math.abs(stock.shares * quote.change * stockPointValue(stock))
         : null;
     case "marketValue":
       // 期貨保證金未知、無市值，排最後（null）。

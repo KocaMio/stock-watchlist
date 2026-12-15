@@ -2,6 +2,8 @@
 // 官方公開資料抓上市/上櫃公司與 ETF 清單，快取在 IndexedDB（每日更新），
 // 供新增股票時以中文名稱片段、英文簡稱或代號片段模糊搜尋。
 // 抓不到（離線/來源故障）時回空清單，UI 退回原本的代號輸入，不報錯。
+// 股票期貨 entries（期交所標的清單）另外合併，股票目錄失敗時仍可搜尋期貨。
+import { loadStockFutures, stockFutureDirectoryEntries, stockFutures } from "./stockFutures";
 import { loadState, saveState } from "./store";
 import type { DirectoryEntry } from "./types";
 
@@ -243,6 +245,7 @@ async function refreshDirectory(): Promise<DirectoryEntry[]> {
  * 從未抓過才等第一次抓取；全來源失敗回空清單且 5 分鐘內不重試。
  */
 export async function loadDirectory(): Promise<DirectoryEntry[]> {
+  const futures = stockFutureDirectoryEntries(await loadStockFutures().catch(() => stockFutures()));
   const state = await loadState();
   const cached = state.directory;
   if (cached && cached.entries.length > 0) {
@@ -253,9 +256,9 @@ export async function loadDirectory(): Promise<DirectoryEntry[]> {
           refreshInFlight = null;
         });
     }
-    return cached.entries;
+    return [...cached.entries, ...futures];
   }
-  if (Date.now() < negativeRetryAt) return [];
+  if (Date.now() < negativeRetryAt) return futures;
   if (!refreshInFlight) {
     refreshInFlight = refreshDirectory()
       .catch(() => [])
@@ -263,7 +266,7 @@ export async function loadDirectory(): Promise<DirectoryEntry[]> {
         refreshInFlight = null;
       });
   }
-  return refreshInFlight;
+  return [...(await refreshInFlight), ...futures];
 }
 
 export async function searchStocksByName(

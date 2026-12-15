@@ -14,6 +14,7 @@ import { CandleChart, ChipsChart, IntradayChart, CHIPS_SERIES_LABELS, type Chips
 import { EditHoldingModal } from "./dialogs";
 import {
 computePnl,
+contractMonthLabel,
 fmtDayLabel,
 fmtInt,
 fmtLots,
@@ -24,7 +25,9 @@ fmtQuotePrice,
 fmtQuoteTimeSec,
 fmtSignedInt,
 fmtNum,
+isTxFutures,
 quoteSourceLabel,
+stockPointValue,
 trendClass,
 type Bar,
 type ChipsDay,
@@ -420,9 +423,9 @@ export function DetailPage({
               <span className="font-mono text-lg text-[var(--dim)]">
                 {stock?.code ?? current?.code ?? ""}
               </span>
-              {stock?.quote?.contractMonth ? (
+              {stock && contractMonthLabel(stock.symbol, stock.quote?.contractMonth) ? (
                 <span className="font-mono text-sm text-[var(--dim)]">
-                  TX {stock.quote.contractMonth}
+                  {contractMonthLabel(stock.symbol, stock.quote?.contractMonth)}
                 </span>
               ) : (
                 stock?.symbol && (
@@ -474,10 +477,10 @@ export function DetailPage({
                 <>
                   <div className="mt-2 flex flex-wrap items-baseline gap-x-4">
                     <span className={`font-mono text-4xl font-bold ${trendClass(stock.quote.change)}`}>
-                      {fmtQuotePrice(stock.quote.price, stock.instrumentType)}
+                      {fmtQuotePrice(stock.quote.price, stock.instrumentType, stock.symbol)}
                     </span>
                     <span className={`font-mono text-lg ${trendClass(stock.quote.change)}`}>
-                      {fmtQuoteChange(stock.quote.change, stock.instrumentType)}（{fmtPct(stock.quote.changePct)}）
+                      {fmtQuoteChange(stock.quote.change, stock.instrumentType, stock.symbol)}（{fmtPct(stock.quote.changePct)}）
                     </span>
                     <span className="text-sm text-[var(--dim)]">{unitLabel(stock.currency, stock.instrumentType)}</span>
                   </div>
@@ -545,7 +548,7 @@ export function DetailPage({
                             ? `${stock.quote.intraday.sessionLabel}分時`
                             : "今日分時"}
                       <span className={`ml-2 font-mono text-sm font-normal ${trendClass(stock.quote.change)}`}>
-                        {fmtQuotePrice(stock.quote.price, stock.instrumentType)}（{fmtPct(stock.quote.changePct)}）
+                        {fmtQuotePrice(stock.quote.price, stock.instrumentType, stock.symbol)}（{fmtPct(stock.quote.changePct)}）
                       </span>
                     </h2>
                     <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3">
@@ -562,19 +565,19 @@ export function DetailPage({
                               : "us"
                         }
                         baselineLabel={stock.instrumentType === "FUTURE" ? "參考價" : "昨收"}
-                        integerPrice={stock.instrumentType === "FUTURE"}
+                        integerPrice={isTxFutures(stock.symbol)}
                       />
                     </div>
                   </section>
                 )}
 
                 <section aria-label="報價明細" className="mt-5 grid grid-cols-3 gap-x-4 gap-y-4 sm:grid-cols-4">
-                  <Stat label="開盤" value={fmtQuotePrice(stock.dayOpen, stock.instrumentType)} loading={detailLoading} />
-                  <Stat label="最高" value={fmtQuotePrice(stock.dayHigh, stock.instrumentType)} loading={detailLoading} />
-                  <Stat label="最低" value={fmtQuotePrice(stock.dayLow, stock.instrumentType)} loading={detailLoading} />
+                  <Stat label="開盤" value={fmtQuotePrice(stock.dayOpen, stock.instrumentType, stock.symbol)} loading={detailLoading} />
+                  <Stat label="最高" value={fmtQuotePrice(stock.dayHigh, stock.instrumentType, stock.symbol)} loading={detailLoading} />
+                  <Stat label="最低" value={fmtQuotePrice(stock.dayLow, stock.instrumentType, stock.symbol)} loading={detailLoading} />
                   <Stat
                     label={stock.instrumentType === "FUTURE" ? "參考價" : "前收"}
-                    value={fmtQuotePrice(stock.quote?.prevClose, stock.instrumentType)}
+                    value={fmtQuotePrice(stock.quote?.prevClose, stock.instrumentType, stock.symbol)}
                   />
                   {stock.instrumentType !== "INDEX" && (
                     <Stat
@@ -624,7 +627,7 @@ export function DetailPage({
                     K 線
                     {rangeStats && (
                       <span className={`ml-2 font-mono text-sm font-normal ${trendClass(rangeStats.change)}`}>
-                        區間 {fmtQuoteChange(rangeStats.change, stock.instrumentType)}（{fmtPct(rangeStats.pct)}）
+                        區間 {fmtQuoteChange(rangeStats.change, stock.instrumentType, stock.symbol)}（{fmtPct(rangeStats.pct)}）
                       </span>
                     )}
                   </h2>
@@ -662,7 +665,7 @@ export function DetailPage({
                               ? "張"
                               : "股"
                       }
-                      integerPrice={stock.instrumentType === "FUTURE"}
+                      integerPrice={isTxFutures(stock.symbol)}
                     />
                   </div>
                 )}
@@ -685,6 +688,7 @@ export function DetailPage({
                 bars={allBars}
                 currency={stock.currency}
                 instrumentType={stock.instrumentType}
+                symbol={stock.symbol}
                 loading={barsQuery.isPending}
                 error={barsQuery.error != null}
               />
@@ -704,12 +708,14 @@ function TwentyDaySection({
   bars,
   currency,
   instrumentType,
+  symbol,
   loading,
   error,
 }: {
   bars: Bar[];
   currency: string;
   instrumentType: string;
+  symbol: string;
   loading: boolean;
   error: boolean;
 }) {
@@ -744,11 +750,11 @@ function TwentyDaySection({
                 return (
                   <tr key={b.date} className="border-b border-[var(--border)] last:border-0">
                     <td className="px-3 py-1.5">{fmtDayLabel(b.date)}</td>
-                    <td className="px-3 py-1.5 text-right">{fmtQuotePrice(b.open, instrumentType)}</td>
-                    <td className="px-3 py-1.5 text-right">{fmtQuotePrice(b.high, instrumentType)}</td>
-                    <td className="px-3 py-1.5 text-right">{fmtQuotePrice(b.low, instrumentType)}</td>
-                    <td className="px-3 py-1.5 text-right">{fmtQuotePrice(b.close, instrumentType)}</td>
-                    <td className={`px-3 py-1.5 text-right ${trendClass(chg)}`}>{fmtQuoteChange(chg, instrumentType)}</td>
+                    <td className="px-3 py-1.5 text-right">{fmtQuotePrice(b.open, instrumentType, symbol)}</td>
+                    <td className="px-3 py-1.5 text-right">{fmtQuotePrice(b.high, instrumentType, symbol)}</td>
+                    <td className="px-3 py-1.5 text-right">{fmtQuotePrice(b.low, instrumentType, symbol)}</td>
+                    <td className="px-3 py-1.5 text-right">{fmtQuotePrice(b.close, instrumentType, symbol)}</td>
+                    <td className={`px-3 py-1.5 text-right ${trendClass(chg)}`}>{fmtQuoteChange(chg, instrumentType, symbol)}</td>
                     <td className="px-3 py-1.5 text-right">{b.volume != null ? fmtInt(isFuture || currency !== "TWD" ? b.volume : b.volume / 1000) : "—"}</td>
                   </tr>
                 );
@@ -762,7 +768,7 @@ function TwentyDaySection({
 }
 
 function MyHoldingSection({ stock, onEdit }: { stock: StockDetail; onEdit: () => void }) {
-  const pnl = computePnl(stock.shares, stock.costPrice, stock.quote?.price, stock.instrumentType);
+  const pnl = computePnl(stock.shares, stock.costPrice, stock.quote?.price, stock.instrumentType, stockPointValue(stock));
   return (
     <section aria-label="我的持股" className="mt-6 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4">
       <div className="flex items-center justify-between">
@@ -783,9 +789,9 @@ function MyHoldingSection({ stock, onEdit }: { stock: StockDetail; onEdit: () =>
               label="部位"
               value={`${(stock.shares ?? 0) < 0 ? "空單" : "多單"} ${fmtInt(Math.abs(stock.shares ?? 0))} 口`}
             />
-            <Stat label="進場點數" value={`${fmtInt(stock.costPrice)} 點`} />
+            <Stat label="進場點數" value={`${fmtQuotePrice(stock.costPrice, stock.instrumentType, stock.symbol)} 點`} />
             <div>
-              <div className="text-xs text-[var(--dim)]">未實現損益（200 元/點）</div>
+              <div className="text-xs text-[var(--dim)]">未實現損益（{fmtInt(stockPointValue(stock))} 元/點）</div>
               <div className={`font-mono text-base font-semibold ${trendClass(pnl.pnl)}`}>
                 {fmtSignedInt(pnl.pnl)}
               </div>

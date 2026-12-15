@@ -7,15 +7,14 @@ import {
   addStockFailureMessage,
   applyMisNames,
   intradayOut,
-  isTxAlias,
-  isTxSymbol,
+  isFuturesSymbol,
   isUnknownSymbol,
   needsNameBackfill,
-  normalizeSymbolInput,
   quoteStaleMs,
   refreshQuotes,
   resolveInput,
 } from "./quotes";
+import { ensureStockFuturesFresh, pointValueForSymbol } from "./stockFutures";
 import { loadState, mutateState, saveState } from "./store";
 import type { ExtensionState, ItemRecord, QuotePayload, RefreshStatus, TabRecord } from "./types";
 
@@ -78,7 +77,7 @@ function itemOut(state: ExtensionState, tab: TabRecord, item: ItemRecord) {
   const snap = state.quotes[item.symbol];
   const instrumentType =
     snap?.payload.instrumentType ??
-    (isTxSymbol(item.symbol) ? "FUTURE" : item.symbol.startsWith("^") ? "INDEX" : "EQUITY");
+    (isFuturesSymbol(item.symbol) ? "FUTURE" : item.symbol.startsWith("^") ? "INDEX" : "EQUITY");
   return {
     id: item.id,
     tabId: item.tabId,
@@ -87,9 +86,11 @@ function itemOut(state: ExtensionState, tab: TabRecord, item: ItemRecord) {
     name: item.name,
     shares: tab.kind === "holdings" ? item.shares : null,
     costPrice: tab.kind === "holdings" ? item.costPrice : null,
+    // 每點金額：台指期 200、股票期貨 2000/小型 100、股票 1，供損益乘數。
+    pointValue: pointValueForSymbol(item.symbol),
     currency:
       snap?.payload.currency ??
-      (item.symbol.endsWith(".TW") || item.symbol.endsWith(".TWO") || isTxSymbol(item.symbol) ||
+      (item.symbol.endsWith(".TW") || item.symbol.endsWith(".TWO") || isFuturesSymbol(item.symbol) ||
       ["^TWII", "^TWOII", "^TFNI"].includes(item.symbol)
         ? "TWD"
         : "USD"),
@@ -212,6 +213,7 @@ const ok = { ok: true as const };
 export const api = {
   async listTabs(_args: Record<string, never>) {
     ensureIndustryFresh();
+    ensureStockFuturesFresh();
     const state = await loadState();
     const tabs = [...state.tabs].sort((a, b) => a.sortOrder - b.sortOrder || a.id - b.id);
     return { tabs: tabs.map((t) => tabOut(state, t)) };
@@ -367,7 +369,7 @@ export const api = {
       currency: snap?.payload.currency ?? "TWD",
       instrumentType:
         snap?.payload.instrumentType ??
-        (isTxSymbol(item.symbol) ? "FUTURE" : item.symbol.startsWith("^") ? "INDEX" : "EQUITY"),
+        (isFuturesSymbol(item.symbol) ? "FUTURE" : item.symbol.startsWith("^") ? "INDEX" : "EQUITY"),
       stale: !snap || snap.fetchedAt < Date.now() - 60_000,
     };
   },
@@ -389,8 +391,8 @@ export const api = {
     if (!tab) throw new Error("找不到這個分頁");
     const resolved = await resolveInput(args.code).catch(() => null);
     if (!resolved) throw new Error(addStockFailureMessage(args.code, tab.kind));
-    if (tab.kind === "holdings" && !resolved.isTwStock && !isTxSymbol(resolved.symbol)) {
-      throw new Error("庫存清單接受台股代號與台指期；美股、指數請加到自選類分頁");
+    if (tab.kind === "holdings" && !resolved.isTwStock && !isFuturesSymbol(resolved.symbol)) {
+      throw new Error("庫存清單接受台股代號、台指期與股票期貨；美股、指數請加到自選類分頁");
     }
     const existing = state.items.find((i) => i.tabId === tab.id && i.symbol === resolved.symbol);
     if (existing) {
@@ -422,8 +424,8 @@ export const api = {
       if (!item) throw new Error("找不到這支股票");
       const tab = state.tabs.find((t) => t.id === item.tabId);
       if (tab?.kind !== "holdings") throw new Error("自選類分頁不設定持股與損益");
-      if (args.shares != null && args.shares < 0 && !isTxSymbol(item.symbol)) {
-        throw new Error("只有台指期部位可以用負口數表示空單");
+      if (args.shares != null && args.shares < 0 && !isFuturesSymbol(item.symbol)) {
+        throw new Error("只有期貨部位可以用負口數表示空單");
       }
       item.shares = args.shares;
       item.costPrice = args.costPrice;

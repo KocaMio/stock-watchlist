@@ -4,10 +4,16 @@
 // - 美股/美股指數：Yahoo chart。
 // - 櫃買指數歷史：櫃買中心官方資料，盤中 MIS 疊加。
 // - 台指期近月：鉅亨即時報價＋5 分 K 分時，期交所 CSV 日 K 歷史。
-import type { Bar, IntradaySeries, ItemRecord, QuotePayload } from "./types";
+// - 股票期貨近月（CDF.TAIFEX 等）：期交所 MIS 即時報價，失敗退期交所
+//   CSV 每日行情最新日盤（不假造即時）；分時累積比照台指期盤別邏輯。
+import { findStockFuture, loadStockFutures, resolveStockFutureInput } from "./stockFutures";
+import type { Bar, IntradaySeries, ItemRecord, QuotePayload, StockFuture } from "./types";
 
 export const TX_SYMBOL = "TXF.TAIFEX";
 export const isTxSymbol = (symbol: string) => symbol === TX_SYMBOL;
+/** 所有期交所期貨（台指期＋股票期貨）：canonical symbol 以 .TAIFEX 結尾。 */
+export const isFuturesSymbol = (symbol: string) => symbol.endsWith(".TAIFEX");
+export const isStockFutureSymbol = (symbol: string) => isFuturesSymbol(symbol) && !isTxSymbol(symbol);
 export const isUnknownSymbol = (symbol: string) => symbol.startsWith("UNKNOWN:");
 
 export const INDEX_NAMES: Record<string, string> = {
@@ -47,7 +53,7 @@ const MIS_INDEX_CHANNELS: Record<string, string> = {
 };
 
 export function sessionFor(symbol: string): MarketSession {
-  if (symbol.endsWith(".TW") || symbol.endsWith(".TWO") || symbol in MIS_INDEX_CHANNELS || isTxSymbol(symbol)) {
+  if (symbol.endsWith(".TW") || symbol.endsWith(".TWO") || symbol in MIS_INDEX_CHANNELS || isFuturesSymbol(symbol)) {
     return TW_SESSION;
   }
   return US_SESSION;
@@ -128,7 +134,7 @@ export function mergeIntraday(
 }
 
 function appendIntradayPoint(payload: QuotePayload, epochMs: number, price: number): QuotePayload {
-  if (isTxSymbol(payload.symbol)) {
+  if (isFuturesSymbol(payload.symbol)) {
     const fut = futuresSessionAt(epochMs) ?? lastFuturesSession(epochMs);
     if (!fut || epochMs > fut.endEpoch + 10 * 60_000) return payload;
     const series: IntradaySeries = {
@@ -149,11 +155,15 @@ function appendIntradayPoint(payload: QuotePayload, epochMs: number, price: numb
   return { ...payload, intraday: mergeIntraday(payload.intraday, series, session) };
 }
 
-async function fetchWithTimeout(url: string, timeoutMs = 10_000): Promise<Response> {
+async function fetchWithTimeout(url: string, timeoutMs = 10_000, init?: RequestInit): Promise<Response> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    return await fetch(url, { signal: controller.signal, headers: { Accept: "application/json" } });
+    return await fetch(url, {
+      ...init,
+      signal: controller.signal,
+      headers: { Accept: "application/json", ...(init?.headers ?? {}) },
+    });
   } finally {
     clearTimeout(timer);
   }
@@ -307,7 +317,7 @@ function intradayHasGap(series: IntradaySeries | undefined, session: MarketSessi
 }
 
 async function maybeBackfillIntraday(payload: QuotePayload): Promise<QuotePayload> {
-  if (isTxSymbol(payload.symbol)) return payload;
+  if (isFuturesSymbol(payload.symbol)) return payload;
   const session = sessionFor(payload.symbol);
   const now = tzParts(Date.now(), session.timeZone);
   const isWeekday = now.weekday >= 1 && now.weekday <= 5;
@@ -558,6 +568,10 @@ export function quoteStaleMs(item: { symbol: string; code: string }): number {
     if (Date.now() < cnyesBackoffUntil) return 60_000;
     return futuresSessionAt(Date.now()) ? 4_000 : 60_000;
   }
+  if (isStockFutureSymbol(item.symbol)) {
+    if (Date.now() < taifexMisBackoffUntil) return 60_000;
+    return futuresSessionAt(Date.now()) ? 4_000 : 60_000;
+  }
   if (!twIntradayNow()) return 60_000;
   if (lastMisMarketState === "holiday") return 60_000;
   if (Date.now() < misBackoffUntil) return 60_000;
@@ -660,6 +674,7 @@ async function fetchQuoteWithMis(
   existing: QuotePayload | undefined,
 ): Promise<QuotePayload> {
   if (isTxSymbol(item.symbol)) return fetchTxQuote(existing);
+  if (isStockFutureSymbol(item.symbol)) return fetchStockFutureQuote(item.symbol, existing);
   if (mis && misUsable(mis, state) && mis.prevClose != null) {
     const todayIso = taipeiDate(Date.now());
     const lastBar = existing?.bars[existing.bars.length - 1];
@@ -913,29 +928,10 @@ async function fetchCnyesTxIntraday(session: FuturesSession): Promise<[number, n
   return points.length > 0 ? points : null;
 }
 
-async function fetchTxHistory(): Promise<Bar[]> {
-  const todayIso = taipeiDate(Date.now());
-  const chunks: [string, string][] = [];
-  for (let back = 3; back >= 0; back--) {
-    const end = isoAddDays(todayIso, -30 * back);
-    chunks.push([isoAddDays(end, -29), end]);
-  }
-  const slash = (iso: string) => iso.replace(/-/g, "/");
-  const settled = await Promise.allSettled(
-    chunks.map(async ([start, end]) => {
-      const url =
-        `https://www.taifex.com.tw/cht/3/futDataDown?down_type=1&commodity_id=TX` +
-        `&queryStartDate=${encodeURIComponent(slash(start))}&queryEndDate=${encodeURIComponent(slash(end))}`;
-      const res = await fetchWithTimeout(url, 20_000);
-      if (!res.ok) throw new Error(`期交所每日行情回應 ${res.status}`);
-      const buf = new Uint8Array(await res.arrayBuffer());
-      let text = "";
-      for (let i = 0; i < buf.length; i += 8192) text += String.fromCharCode(...buf.subarray(i, i + 8192));
-      return text;
-    }),
-  );
-  const texts = settled.flatMap((r) => (r.status === "fulfilled" ? [r.value] : []));
-  if (texts.length === 0) throw new Error("期交所每日行情抓取失敗");
+/** 解析期交所每日行情 CSV：每交易日取近月（第三週三規則）日盤 bar。
+ * 欄位：日期,契約,到期月份,開,高,低,收,漲跌,漲跌%,成交量,結算價,
+ * 未沖銷,買價,賣價,歷史高,歷史低,暫停交易,交易時段（一般/盤後）,... */
+export function parseTaifexCsv(texts: string[]): Bar[] {
   const byDate = new Map<string, { month: string; bar: Bar; openInterest: number }[]>();
   for (const text of texts) {
     for (const line of text.split(/\r?\n/)) {
@@ -943,6 +939,9 @@ async function fetchTxHistory(): Promise<Bar[]> {
       if (cols.length < 18) continue;
       const date = (cols[0] ?? "").trim().replace(/\//g, "-");
       if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) continue;
+      // 只取日盤（一般）列，夜盤（盤後）不進日 K；無此欄的舊格式照收。
+      const sessionCol = (cols[17] ?? "").trim();
+      if (sessionCol && sessionCol !== "一般") continue;
       if (parseNumOrNull(cols[10]) == null || parseNumOrNull(cols[11]) == null) continue;
       const month = (cols[2] ?? "").trim();
       const close = parseNumOrNull(cols[6]);
@@ -970,8 +969,40 @@ async function fetchTxHistory(): Promise<Bar[]> {
     const picked = rows.find((r) => r.month === front) ?? rows.slice().sort((a, b) => b.openInterest - a.openInterest)[0];
     if (picked) bars.push(picked.bar);
   }
-  if (bars.length === 0) throw new Error("期交所每日行情查無台指期資料");
   return bars.slice(-90);
+}
+
+async function fetchFuturesHistory(commodityId: string): Promise<Bar[]> {
+  const todayIso = taipeiDate(Date.now());
+  const chunks: [string, string][] = [];
+  for (let back = 3; back >= 0; back--) {
+    const end = isoAddDays(todayIso, -30 * back);
+    chunks.push([isoAddDays(end, -29), end]);
+  }
+  const slash = (iso: string) => iso.replace(/-/g, "/");
+  const settled = await Promise.allSettled(
+    chunks.map(async ([start, end]) => {
+      const url =
+        `https://www.taifex.com.tw/cht/3/futDataDown?down_type=1&commodity_id=${encodeURIComponent(commodityId)}` +
+        `&queryStartDate=${encodeURIComponent(slash(start))}&queryEndDate=${encodeURIComponent(slash(end))}`;
+      const res = await fetchWithTimeout(url, 20_000);
+      if (!res.ok) throw new Error(`期交所每日行情回應 ${res.status}`);
+      const buf = new Uint8Array(await res.arrayBuffer());
+      // 期交所 CSV 為 Big5 編碼（「一般/盤後」欄位需正確解碼才能篩日盤）。
+      try {
+        return new TextDecoder("big5").decode(buf);
+      } catch {
+        let text = "";
+        for (let i = 0; i < buf.length; i += 8192) text += String.fromCharCode(...buf.subarray(i, i + 8192));
+        return text;
+      }
+    }),
+  );
+  const texts = settled.flatMap((r) => (r.status === "fulfilled" ? [r.value] : []));
+  if (texts.length === 0) throw new Error("期交所每日行情抓取失敗");
+  const bars = parseTaifexCsv(texts);
+  if (bars.length === 0) throw new Error(`期交所每日行情查無 ${commodityId} 資料`);
+  return bars;
 }
 
 async function fetchTxQuote(existing: QuotePayload | undefined): Promise<QuotePayload> {
@@ -1039,7 +1070,7 @@ async function fetchTxQuote(existing: QuotePayload | undefined): Promise<QuotePa
     (bars.length < 20 || !historyDate || daysBetween(historyDate, todayIso) >= 7 ||
       (lastBar != null && hasWeekdayBetween(lastBar.date, todayIso) && historyDate !== todayIso));
   if (historyDue) {
-    const fresh = await fetchTxHistory().catch(() => null);
+    const fresh = await fetchFuturesHistory("TX").catch(() => null);
     if (fresh) {
       bars = fresh;
       historyDate = todayIso;
@@ -1084,6 +1115,306 @@ async function fetchTxQuote(existing: QuotePayload | undefined): Promise<QuotePa
 }
 
 // ---------------------------------------------------------------------------
+// 股票期貨（期交所 MIS 即時＋期交所 CSV 歷史/備援）
+// ---------------------------------------------------------------------------
+
+export interface TaifexMisQuote {
+  dispName: string;
+  contractMonth: string; // YYYYMM
+  price: number;
+  refPrice: number | null;
+  open: number | null;
+  high: number | null;
+  low: number | null;
+  volume: number | null;
+  timeText: string;
+}
+
+function positiveNum(v: unknown): number | null {
+  const n = typeof v === "number" ? v : typeof v === "string" ? Number(v.replace(/,/g, "").trim()) : NaN;
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+/**
+ * 從期交所 MIS QuoteList 選近月列：DispCName 形如「台積電期貨2612」，
+ * 以簡稱開頭、尾碼 YYMM 判定月份，取不早於近月月份的最小月份列
+ * （查無則取最大月份）。價格優先最後成交價，其次買賣中價/開盤/參考價。
+ */
+export function parseTaifexMisQuoteList(
+  rows: Array<Record<string, unknown>>,
+  futureName: string,
+  frontMonth: string,
+): TaifexMisQuote | null {
+  const frontYYMM = frontMonth.slice(2);
+  const candidates: Array<{ yymm: string; quote: TaifexMisQuote }> = [];
+  for (const row of rows) {
+    const dispName = typeof row.DispCName === "string" ? row.DispCName.trim() : "";
+    if (!dispName.startsWith(futureName)) continue;
+    const suffix = dispName.slice(futureName.length).trim();
+    const monthMatch = suffix.match(/^(\d{2})(\d{2})/);
+    if (!monthMatch) continue;
+    const yymm = `${monthMatch[1]}${monthMatch[2]}`;
+    const refPrice = positiveNum(row.CRefPrice);
+    const open = positiveNum(row.COpenPrice);
+    const bid = positiveNum(row.CBidPrice1);
+    const ask = positiveNum(row.CAskPrice1);
+    const price =
+      positiveNum(row.CLastPrice) ??
+      (bid != null && ask != null ? (bid + ask) / 2 : null) ??
+      open ??
+      refPrice;
+    if (price == null) continue;
+    candidates.push({
+      yymm,
+      quote: {
+        dispName,
+        contractMonth: `20${yymm}`,
+        price,
+        refPrice,
+        open,
+        high: positiveNum(row.CHighPrice),
+        low: positiveNum(row.CLowPrice),
+        volume: positiveNum(row.CTotalVolume),
+        timeText: typeof row.CTime === "string" ? row.CTime.trim() : "",
+      },
+    });
+  }
+  if (candidates.length === 0) return null;
+  candidates.sort((a, b) => a.yymm.localeCompare(b.yymm));
+  return (candidates.find((c) => c.yymm >= frontYYMM) ?? candidates[candidates.length - 1])?.quote ?? null;
+}
+
+/** MIS CTime（HH:MM:SS / HHMMSS / 含日期時間）→ epoch ms。
+ * 夜盤跨午夜：時間在清晨（<06:00）時日期為盤別起始日+1。解析失敗回 null。 */
+export function taifexQuoteTime(timeText: string, session: FuturesSession): number | null {
+  const text = timeText.trim();
+  const hms = text.match(/(\d{1,2}):(\d{2})(?::(\d{2}))?/);
+  const compact = hms ? null : text.match(/(?:^|\D)(\d{2})(\d{2})(\d{2})(?:\D|$)/);
+  const hour = Number(hms?.[1] ?? compact?.[1]);
+  const minute = Number(hms?.[2] ?? compact?.[2]);
+  const second = Number(hms?.[3] ?? compact?.[3] ?? 0);
+  if (!Number.isFinite(hour) || !Number.isFinite(minute) || hour > 23 || minute > 59) return null;
+  const date =
+    session.kind === "night" && hour < 6 ? isoAddDays(session.startDate, 1) : session.startDate;
+  return zonedEpochMs(date, hour * 60 + minute, "Asia/Taipei") + second * 1000;
+}
+
+// 期交所 MIS 股票期貨的 KindID 未公開：依序試 "1"/"2"/"3"，
+// MarketType 日盤 "0"、夜盤推測 "1"，依盤別先試對應、失敗試另一個；
+// 成功組合快取，之後直接用。整體失敗退避（比照鉅亨）並退 CSV 備援。
+let taifexMisKindId: string | null = null;
+let taifexMisBackoffUntil = 0;
+let taifexMisFailCount = 0;
+const taifexMisCache = new Map<string, { quote: TaifexMisQuote; at: number }>();
+const taifexMisInFlight = new Map<string, Promise<TaifexMisQuote>>();
+
+async function fetchTaifexMisOnce(
+  future: StockFuture,
+  marketType: string,
+  kindId: string,
+  frontMonth: string,
+): Promise<TaifexMisQuote | null> {
+  const res = await fetchWithTimeout("https://mis.taifex.com.tw/futures/api/getQuoteList", 8_000, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      MarketType: marketType,
+      SymbolType: "F",
+      KindID: kindId,
+      CID: future.code,
+      ExpireMonth: "",
+      RowSize: "全部",
+      PageNo: "",
+      SortColumn: "",
+      AscDesc: "A",
+    }),
+  });
+  if (!res.ok) throw new Error(`期交所 MIS 回應 ${res.status}`);
+  const json = (await res.json()) as { RtData?: { QuoteList?: Array<Record<string, unknown>> } };
+  const rows = json.RtData?.QuoteList;
+  if (!Array.isArray(rows) || rows.length === 0) return null;
+  return parseTaifexMisQuoteList(rows, future.name, frontMonth);
+}
+
+async function getTaifexMisQuote(future: StockFuture, session: FuturesSession): Promise<TaifexMisQuote> {
+  const cached = taifexMisCache.get(future.code);
+  if (cached && Date.now() - cached.at < 4_000) return cached.quote;
+  if (Date.now() < taifexMisBackoffUntil) throw new Error("期交所 MIS 暫時無法取得（退避中）");
+  const inFlight = taifexMisInFlight.get(future.code);
+  if (inFlight) return inFlight;
+  const task = (async (): Promise<TaifexMisQuote> => {
+    try {
+      const frontMonth = frontContractMonth(session.tradingDate);
+      const marketTypes = session.kind === "night" ? ["1", "0"] : ["0", "1"];
+      const kindIds = [...new Set([taifexMisKindId, "1", "2", "3"].filter((k): k is string => k != null))];
+      let lastError: Error | null = null;
+      for (const marketType of marketTypes) {
+        for (const kindId of kindIds) {
+          try {
+            const quote = await fetchTaifexMisOnce(future, marketType, kindId, frontMonth);
+            if (quote) {
+              taifexMisKindId = kindId;
+              taifexMisCache.set(future.code, { quote, at: Date.now() });
+              taifexMisFailCount = 0;
+              return quote;
+            }
+          } catch (err) {
+            lastError = err instanceof Error ? err : new Error("期交所 MIS 抓取失敗");
+          }
+        }
+      }
+      throw lastError ?? new Error(`期交所 MIS 查無 ${future.name} 報價`);
+    } catch (err) {
+      taifexMisFailCount += 1;
+      taifexMisBackoffUntil = Date.now() + Math.min(300_000, 30_000 * 2 ** (taifexMisFailCount - 1));
+      throw err;
+    } finally {
+      taifexMisInFlight.delete(future.code);
+    }
+  })();
+  taifexMisInFlight.set(future.code, task);
+  return task;
+}
+
+// CSV 歷史短快取：MIS 故障退 CSV 時避免每個刷新週期重抓 4 段 CSV。
+const futuresHistoryCache = new Map<string, { bars: Bar[]; at: number }>();
+async function getFuturesHistoryCached(commodityId: string): Promise<Bar[]> {
+  const cached = futuresHistoryCache.get(commodityId);
+  if (cached && Date.now() - cached.at < 10 * 60_000) return cached.bars;
+  const bars = await fetchFuturesHistory(commodityId);
+  futuresHistoryCache.set(commodityId, { bars, at: Date.now() });
+  return bars;
+}
+
+async function fetchStockFutureQuote(
+  symbol: string,
+  existing: QuotePayload | undefined,
+): Promise<QuotePayload> {
+  const code = symbol.slice(0, -".TAIFEX".length);
+  await loadStockFutures().catch(() => undefined);
+  const future: StockFuture =
+    findStockFuture(code) ?? { code, underlying: "", name: code, fullName: code };
+  const nowMs = Date.now();
+  const todayIso = taipeiDate(nowMs);
+  const session = futuresSessionAt(nowMs) ?? lastFuturesSession(nowMs) ?? relevantFuturesSession(nowMs, nowMs);
+
+  const misQuote = await getTaifexMisQuote(future, session).catch(() => null);
+  if (misQuote) {
+    const inSession = nowMs >= session.startEpoch && nowMs <= session.endEpoch;
+    const parsedTime = taifexQuoteTime(misQuote.timeText, session);
+    const quoteTime =
+      parsedTime != null && parsedTime >= session.startEpoch - 30 * 60_000
+        ? Math.min(parsedTime, session.endEpoch + 10 * 60_000)
+        : inSession
+          ? nowMs
+          : session.endEpoch;
+    const sameSessionExisting = existing?.intraday?.startEpoch === session.startEpoch ? existing : undefined;
+    const dayHigh =
+      misQuote.high != null && sameSessionExisting?.dayHigh != null
+        ? Math.max(misQuote.high, sameSessionExisting.dayHigh)
+        : (misQuote.high ?? sameSessionExisting?.dayHigh ?? null);
+    const dayLow =
+      misQuote.low != null && sameSessionExisting?.dayLow != null
+        ? Math.min(misQuote.low, sameSessionExisting.dayLow)
+        : (misQuote.low ?? sameSessionExisting?.dayLow ?? null);
+    const volume =
+      misQuote.volume != null && sameSessionExisting?.volume != null
+        ? Math.max(misQuote.volume, sameSessionExisting.volume)
+        : (misQuote.volume ?? sameSessionExisting?.volume ?? null);
+
+    let bars = existing?.bars ?? [];
+    let historyDate = existing?.historyDate;
+    let historyRetryAfter = existing?.historyRetryAfter;
+    const lastBar = bars[bars.length - 1];
+    const historyDue =
+      !(historyRetryAfter != null && nowMs < historyRetryAfter) &&
+      (bars.length < 20 || !historyDate || daysBetween(historyDate, todayIso) >= 7 ||
+        (lastBar != null && hasWeekdayBetween(lastBar.date, todayIso) && historyDate !== todayIso));
+    if (historyDue) {
+      const fresh = await getFuturesHistoryCached(code).catch(() => null);
+      if (fresh) {
+        bars = fresh;
+        historyDate = todayIso;
+        historyRetryAfter = undefined;
+      } else {
+        historyRetryAfter = nowMs + (bars.length < 20 ? 5 : 60) * 60_000;
+      }
+    }
+    const dayOpen = misQuote.open ?? sameSessionExisting?.dayOpen ?? null;
+    if (session.kind === "day") {
+      const todayBar: Bar = { date: session.startDate, open: dayOpen, high: dayHigh, low: dayLow, close: misQuote.price, volume };
+      const last = bars[bars.length - 1];
+      if (last && last.date === session.startDate) {
+        if (inSession) bars = [...bars.slice(0, -1), todayBar];
+      } else if (!last || session.startDate > last.date) {
+        bars = [...bars, todayBar].slice(-90);
+      }
+    }
+    const highs = bars.map((b) => b.high).filter((v): v is number => v != null);
+    const lows = bars.map((b) => b.low).filter((v): v is number => v != null);
+    let payload: QuotePayload = {
+      symbol,
+      exchange: "TAIFEX",
+      currency: "TWD",
+      instrumentType: "FUTURE",
+      price: misQuote.price,
+      prevClose: misQuote.refPrice,
+      dayOpen,
+      dayHigh,
+      dayLow,
+      volume,
+      week52High: highs.length ? Math.max(...highs, dayHigh ?? 0) : dayHigh,
+      week52Low: lows.length ? Math.min(...lows, dayLow ?? Number.POSITIVE_INFINITY) : dayLow,
+      marketCap: null,
+      quoteTime,
+      bars,
+      source: "taifex",
+      trialPrice: null,
+      contractMonth: misQuote.contractMonth,
+      historyDate,
+      historyRetryAfter,
+      intraday: existing?.intraday,
+      intradayFetchedAt: existing?.intradayFetchedAt,
+    };
+    // 分時累積比照台指期：只在盤別時段內記錄即時點，不假造歷史分時。
+    if (inSession) payload = appendIntradayPoint(payload, nowMs, misQuote.price);
+    return payload;
+  }
+
+  // MIS 失敗：退期交所 CSV 每日行情最新日盤 bar，quoteTime 標該日
+  // 13:45（日盤收盤），不假造即時；分時保留既有累積。
+  const bars = await getFuturesHistoryCached(code);
+  const last = bars[bars.length - 1];
+  const prev = bars[bars.length - 2];
+  if (!last || last.close == null) throw new Error(`期交所查無 ${future.name} 資料`);
+  const highs = bars.map((b) => b.high).filter((v): v is number => v != null);
+  const lows = bars.map((b) => b.low).filter((v): v is number => v != null);
+  return {
+    symbol,
+    exchange: "TAIFEX",
+    currency: "TWD",
+    instrumentType: "FUTURE",
+    price: last.close,
+    prevClose: prev?.close ?? null,
+    dayOpen: last.open,
+    dayHigh: last.high,
+    dayLow: last.low,
+    volume: last.volume,
+    week52High: highs.length ? Math.max(...highs) : null,
+    week52Low: lows.length ? Math.min(...lows) : null,
+    marketCap: null,
+    quoteTime: new Date(`${last.date}T13:45:00+08:00`).getTime(),
+    bars,
+    source: "taifex",
+    trialPrice: null,
+    contractMonth: frontContractMonth(last.date),
+    historyDate: todayIso,
+    intraday: existing?.intraday,
+    intradayFetchedAt: existing?.intradayFetchedAt,
+  };
+}
+
+// ---------------------------------------------------------------------------
 // 批次刷新入口
 // ---------------------------------------------------------------------------
 
@@ -1095,7 +1426,7 @@ export interface RefreshOutcome {
 
 /** 匯入的台股暫時名稱就是代號本身（名稱不進 JSON），需要靠 MIS 回填。 */
 export function needsNameBackfill(item: Pick<ItemRecord, "code" | "symbol" | "name">): boolean {
-  if (isUnknownSymbol(item.symbol) || isTxSymbol(item.symbol)) return false;
+  if (isUnknownSymbol(item.symbol) || isFuturesSymbol(item.symbol)) return false;
   if (misChannelFor(item.symbol, item.code) == null) return false;
   return !item.name || item.name === item.code || item.name === item.symbol;
 }
@@ -1188,6 +1519,16 @@ export async function resolveInput(raw: string): Promise<ResolvedSymbol | null> 
     if (!payload) return null;
     return { symbol: TX_SYMBOL, code: "TXF", name: "台指期近月", payload, isTwStock: false };
   }
+  // 股票期貨：WCDF&/WCDF/CDF/CDF1!/台積電期貨/台積電期。
+  // 期貨優先於同名美股 ticker（如 CDF），故在美股解析前判定。
+  await loadStockFutures().catch(() => undefined);
+  const future = resolveStockFutureInput(input);
+  if (future) {
+    const symbol = `${future.code}.TAIFEX`;
+    const payload = await fetchStockFutureQuote(symbol, undefined).catch(() => null);
+    if (!payload) return null;
+    return { symbol, code: `W${future.code}&`, name: future.name, payload, isTwStock: false };
+  }
   if (input.startsWith("^")) {
     if (input === "^TWOII") {
       const payload = await fetchTpexIndex().catch(() => null);
@@ -1249,10 +1590,14 @@ export function addStockFailureMessage(raw: string, tabKind: string): string {
   if (isTxAlias(input)) {
     return "台指期報價暫時無法取得，未加入，請稍後再試。";
   }
-  if (tabKind === "holdings") {
-    return `查無台股代號 ${input}，未加入。庫存清單接受台股代號（如 2330、0050）、名稱搜尋（如輸入「台積」選候選）與台指期（WTX&）。`;
+  const future = resolveStockFutureInput(input);
+  if (future) {
+    return `${future.name}（W${future.code}&）報價暫時無法取得，未加入，請稍後再試。`;
   }
-  return `查無代號 ${input}，未加入。目前支援台股代號與名稱搜尋（如 2330、輸入「台積」選候選）、美股 ticker（如 NVDA）、指數代號（如 ^TWII、^GSPC）與台指期近月（WTX&、TX、台指期）。`;
+  if (tabKind === "holdings") {
+    return `查無台股代號 ${input}，未加入。庫存清單接受台股代號（如 2330、0050）、名稱搜尋（如輸入「台積」選候選）、台指期（WTX&）與股票期貨（如 WCDF&、台積電期貨）。`;
+  }
+  return `查無代號 ${input}，未加入。目前支援台股代號與名稱搜尋（如 2330、輸入「台積」選候選）、美股 ticker（如 NVDA）、指數代號（如 ^TWII、^GSPC）、台指期近月（WTX&、TX、台指期）與股票期貨近月（如 WCDF&、CDF、台積電期貨）。`;
 }
 
 // ---------------------------------------------------------------------------
@@ -1269,7 +1614,7 @@ export interface IntradayOut {
 }
 
 export function intradayOut(payload: QuotePayload): IntradayOut {
-  if (isTxSymbol(payload.symbol)) return txIntradayOut(payload);
+  if (isFuturesSymbol(payload.symbol)) return txIntradayOut(payload);
   const session = sessionFor(payload.symbol);
   const now = tzParts(Date.now(), session.timeZone);
   const series = payload.intraday;

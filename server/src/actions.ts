@@ -2,7 +2,9 @@
 // 即時行情（台股上市/上櫃股票、ETF 與台股指數以證交所 MIS 即時報價為
 // 主來源，批次查詢；歷史 K 線/30 日走勢、美股與 MIS 失敗備援用 Yahoo
 // Finance，櫃買指數歷史用櫃買中心官方資料；台指期近月即時報價用鉅亨網
-// 公開報價 API、歷史日 K 用期交所官方每日行情下載，見台指期段落）、
+// 公開報價 API、股票期貨即時報價用期交所 MIS（失敗退期交所官方每日
+// 行情 CSV 最新日盤收盤）、期貨歷史日 K 用期交所官方每日行情下載，
+// 見台指期/股票期貨段落）、
 // 產業分類用證交所
 // 33 類（上市 t187ap03_L＋上櫃 mopsfin_t187ap03_O，24 小時快取，
 // 供選股資訊列與詳情頁產業名稱文字）、清單小線圖是當日分時
@@ -69,9 +71,10 @@ interface QuotePayload {
   quoteTime: number; // epoch ms of the quote itself
   bars: Bar[];
   // 報價來源：mis=證交所 MIS 即時報價、yahoo=Yahoo Finance、
-  // tpex=櫃買中心官方指數資料、cnyes=鉅亨網公開報價（台指期）。
+  // tpex=櫃買中心官方指數資料、cnyes=鉅亨網公開報價（台指期）、
+  // taifex=期交所（股票期貨 MIS 即時報價或官方每日行情 CSV）。
   // 舊快照可能沒有，讀取時視為 null。
-  source?: "mis" | "yahoo" | "tpex" | "cnyes";
+  source?: "mis" | "yahoo" | "tpex" | "cnyes" | "taifex";
   // 台指期近月合約月份 yyyyMM（如 202612），依結算日（每月第三個
   // 星期三）規則推算、自動換月；其他商品無此欄。
   contractMonth?: string;
@@ -207,6 +210,19 @@ function isTxSymbol(symbol: string): boolean {
   return symbol === TX_SYMBOL;
 }
 
+/**
+ * 期貨 symbol：台指期 TXF.TAIFEX、股票期貨 <期交所代碼>.TAIFEX
+ * （如台積電期貨 CDF.TAIFEX，item code 為 WCDF&）。台指期專屬路徑
+ * （鉅亨報價）仍用 isTxSymbol 區分，盤別/分時/部位等共用邏輯用
+ * isFuturesSymbol。
+ */
+function isFuturesSymbol(symbol: string): boolean {
+  return symbol.endsWith(".TAIFEX");
+}
+function isStockFuturesSymbol(symbol: string): boolean {
+  return isFuturesSymbol(symbol) && !isTxSymbol(symbol);
+}
+
 /** 台股（含台股指數）用台北時段，其餘（美股/美股指數）用紐約時段。
  * 台指期有自己的日/夜盤邏輯（見台指期段落），這裡回台北時段只是
  * 讓共用路徑不誤判成美股；期貨分時不走單日時段判定。 */
@@ -215,7 +231,7 @@ function sessionFor(symbol: string): MarketSession {
     symbol.endsWith(".TW") ||
     symbol.endsWith(".TWO") ||
     symbol in MIS_INDEX_CHANNELS ||
-    isTxSymbol(symbol)
+    isFuturesSymbol(symbol)
   ) {
     return TW_SESSION;
   }
@@ -332,8 +348,8 @@ function appendIntradayPoint(
   epochMs: number,
   price: number,
 ): QuotePayload {
-  if (isTxSymbol(payload.symbol)) {
-    // 台指期依盤別累積：點落在進行中的盤，或剛結束的那盤（收盤點）。
+  if (isFuturesSymbol(payload.symbol)) {
+    // 期貨依盤別累積：點落在進行中的盤，或剛結束的那盤（收盤點）。
     const fut = futuresSessionAt(epochMs) ?? lastFuturesSession(epochMs);
     if (!fut || epochMs > fut.endEpoch + 10 * 60_000) return payload;
     const series: IntradaySeries = {
@@ -769,6 +785,12 @@ function quoteStaleMs(item: { symbol: string; code: string }): number {
     if (Date.now() < cnyesBackoffUntil) return 60_000;
     return futuresSessionAt(Date.now()) ? 4_000 : 60_000;
   }
+  if (isStockFuturesSymbol(item.symbol)) {
+    // 股票期貨：期交所 MIS 盤中 4 秒（共用快取＋失敗退避保護）；
+    // MIS 退避中走官方 CSV 最新收盤，60 秒即可。
+    if (Date.now() < taifexMisBackoffUntil) return 60_000;
+    return futuresSessionAt(Date.now()) ? 4_000 : 60_000;
+  }
   if (!twIntradayNow()) return 60_000;
   if (lastMisMarketState === "holiday") return 60_000;
   if (Date.now() < misBackoffUntil) return 60_000;
@@ -994,6 +1016,8 @@ function intradayHasGap(
  * （開盤日未開盤線圖為空，昨天的線今天不顯示）。
  */
 function intradayBackfillDue(payload: QuotePayload): boolean {
+  // 股票期貨分時只有 MIS 快照累積、無外部補齊來源，不排程修復。
+  if (isStockFuturesSymbol(payload.symbol)) return false;
   if (isTxSymbol(payload.symbol)) {
     // 台指期分時由鉅亨 5 分 K 補齊（fetchTxQuote 內處理）：目前盤/
     // 最近一盤的線缺失或尾段缺口超過 10 分鐘、且距上次補齊超過
@@ -1036,8 +1060,9 @@ async function maybeBackfillIntraday(
   payload: QuotePayload,
   signal: AbortSignal,
 ): Promise<QuotePayload> {
-  // 台指期不走 Yahoo 分時補齊（Yahoo 無台指期），fetchTxQuote 已處理。
-  if (isTxSymbol(payload.symbol)) return payload;
+  // 期貨不走 Yahoo 分時補齊（Yahoo 無台指期/股票期貨），各自的
+  // fetch 路徑已處理（台指期鉅亨 5 分 K、股票期貨 MIS 快照累積）。
+  if (isFuturesSymbol(payload.symbol)) return payload;
   if (!intradayBackfillDue(payload)) return payload;
   const fetched = await fetchYahooIntraday(payload.symbol, signal).catch(() => null);
   const session = sessionFor(payload.symbol);
@@ -1062,6 +1087,10 @@ async function fetchQuoteWithMis(
 ): Promise<QuotePayload> {
   // 台指期近月走自己的來源（鉅亨即時報價＋期交所歷史），不進 MIS/Yahoo。
   if (isTxSymbol(item.symbol)) return fetchTxQuote(existing, signal, opts);
+  // 股票期貨走期交所 MIS 即時報價（失敗退官方每日行情 CSV 最新收盤）。
+  if (isStockFuturesSymbol(item.symbol)) {
+    return fetchStockFuturesQuote(item, existing, signal, opts);
+  }
   // 分時補齊（Yahoo 5 分 K）不擋報價刷新：清單/詳情的即時路徑
   // 不補（每檔多一次 Yahoo 請求、MIS 故障退 Yahoo 時更慢），只在
   // 盤中定時累積排程的背景路徑補齊缺段。
@@ -1452,9 +1481,10 @@ async function fetchCnyesTxIntraday(
 /**
  * 期交所官方每日行情下載（CSV、Big5、一次約一個月）組近 3 個月
  * 日 K：取一般交易時段（日盤）列、每日近月合約（結算日規則推算，
- * 查無該月列時改取未平倉最大者）。成交量單位為口。
+ * 查無該月列時改取未平倉最大者）。成交量單位為口。commodity 為
+ * 期交所契約代碼（台指期 TX、股票期貨如 CDF）。
  */
-async function fetchTxHistory(signal: AbortSignal): Promise<Bar[]> {
+async function fetchFuturesHistory(commodity: string, signal: AbortSignal): Promise<Bar[]> {
   const todayIso = taipeiDateFmt.format(new Date());
   const chunks: [string, string][] = [];
   for (let back = 3; back >= 0; back--) {
@@ -1466,7 +1496,7 @@ async function fetchTxHistory(signal: AbortSignal): Promise<Bar[]> {
   const settled = await Promise.allSettled(
     chunks.map(async ([start, end]) => {
       const url =
-        `https://www.taifex.com.tw/cht/3/futDataDown?down_type=1&commodity_id=TX` +
+        `https://www.taifex.com.tw/cht/3/futDataDown?down_type=1&commodity_id=${encodeURIComponent(commodity)}` +
         `&queryStartDate=${encodeURIComponent(slash(start))}` +
         `&queryEndDate=${encodeURIComponent(slash(end))}`;
       const res = await fetchWithTimeout(url, signal, 20_000, {
@@ -1525,8 +1555,13 @@ async function fetchTxHistory(signal: AbortSignal): Promise<Bar[]> {
       rows.slice().sort((a, b) => b.openInterest - a.openInterest)[0];
     if (picked) bars.push(picked.bar);
   }
-  if (bars.length === 0) throw new Error("期交所每日行情查無台指期資料");
+  if (bars.length === 0) throw new Error(`期交所每日行情查無 ${commodity} 資料`);
   return bars.slice(-90);
+}
+
+/** 台指期歷史日 K（期交所每日行情 CSV，commodity=TX）。 */
+function fetchTxHistory(signal: AbortSignal): Promise<Bar[]> {
+  return fetchFuturesHistory("TX", signal);
 }
 
 /**
@@ -1709,6 +1744,804 @@ async function fetchTxQuote(
     historyRetryAfter,
     intraday: series,
     intradayFetchedAt,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 股票期貨（台積電期貨 CDF 等）：近月連續、自動換月，加入代號認得
+// WCDF&（期貨商連續合約代號）、WCDF、CDF、CDF1!、台積電期貨、
+// 台積電期（見 resolveInput）；可加自選類分頁或庫存清單（部位損益
+// 乘數見 stockFuturesPointValue）。canonical symbol=<代碼>.TAIFEX、
+// item code=W<代碼>&、name=中文簡稱。
+//
+// 資料來源：
+// - 標的清單：期交所保證金一覽表（股票類，bq888.taifex.com.tw），
+//   每日快取抓取解析；抓不到用內嵌清單（2026-12-15 抓取，僅期貨
+//   列、不含選擇權列）保底，搜尋/解析不中斷。
+// - 即時報價：鉅亨只有指數期貨（股票期貨回 404），改走期交所行情
+//   資訊網 MIS（mis.taifex.com.tw getQuoteList）。該站從本 server
+//   連線曾回 Cloudflare 520／逾時，可能被擋：失敗時退期交所官方
+//   每日行情 CSV 最新日盤 bar 當報價（price=收盤、prevClose=前一
+//   交易日收盤、quoteTime=該日 13:45 台北、source="taifex"），
+//   不假造即時。MIS 成功時 source 同樣是 "taifex"，分時點依盤別
+//   累積（比照台指期）。
+// - 歷史日 K：期交所官方每日行情 CSV（fetchFuturesHistory，
+//   commodity=股票期貨代碼）。
+// ---------------------------------------------------------------------------
+
+interface StockFuturesContract {
+  code: string; // 期交所英文代碼，如 CDF
+  underlying: string; // 標的證券代號，如 2330
+  name: string; // 中文簡稱，如 台積電期貨
+  fullName: string; // 標的證券全名
+}
+
+/**
+ * 股票期貨乘數（每點金額，期交所官方規格）：ETF 期貨一般型一口
+ * 10,000 受益權單位（10000）、小型 ETF 期貨 1,000（1000）；一般
+ * 股票期貨一口 2,000 股（2000）、小型股票期貨 100 股（100）。
+ * 台指期 200（見 pointValueForSymbolName）。
+ */
+function stockFuturesPointValue(name: string): number {
+  const isEtf = name.includes("ETF");
+  const isSmall = name.startsWith("小型");
+  if (isEtf) return isSmall ? 1_000 : 10_000;
+  return isSmall ? 100 : 2_000;
+}
+
+/** item 的每點金額：台指期 200、股票期貨依名稱規格、非期貨 1。 */
+function pointValueForSymbolName(symbol: string, name: string): number {
+  if (isTxSymbol(symbol)) return 200;
+  if (isStockFuturesSymbol(symbol)) return stockFuturesPointValue(name);
+  return 1;
+}
+
+/** 內嵌股票期貨清單（[代碼, 標的代號, 中文簡稱, 標的全名]，保證金
+ * 一覽表抓不到時的 fallback；每日抓取成功即以官方最新清單為準）。 */
+const STOCK_FUTURES_FALLBACK: Array<[string, string, string, string]> = [
+  ["DFF", "1101", "台泥期貨", "臺灣水泥股份有限公司"], ["DYF", "1102", "亞泥期貨", "亞洲水泥股份有限公司"],
+  ["DZF", "1210", "大成期貨", "大成長城企業股份有限公司"], ["CQF", "1216", "統一期貨", "統一企業股份有限公司"],
+  ["CFF", "1301", "台塑期貨", "台灣塑膠工業股份有限公司"], ["CAF", "1303", "南亞期貨", "南亞塑膠工業股份有限公司"],
+  ["EEF", "1312", "國喬期貨", "國喬石油化學股份有限公司"], ["EGF", "1314", "中石化期貨", "中國石油化學工業開發股份有限公司"],
+  ["EHF", "1319", "東陽期貨", "東陽實業廠股份有限公司"], ["DGF", "1326", "台化期貨", "台灣化學纖維股份有限公司"],
+  ["CRF", "1402", "遠東新期貨", "遠東新世紀股份有限公司"], ["EKF", "1440", "南紡期貨", "臺南紡織股份有限公司"],
+  ["LWF", "1476", "儒鴻期貨", "儒鴻企業股份有限公司"], ["KSF", "1477", "聚陽期貨", "聚陽實業股份有限公司"],
+  ["SCF", "1477", "小型聚陽期貨", "聚陽實業股份有限公司"], ["UAF", "1503", "士電期貨", "士林電機廠股份有限公司"],
+  ["EMF", "1504", "東元期貨", "東元電機股份有限公司"], ["SDF", "1513", "中興電期貨", "中興電工機械股份有限公司"],
+  ["ORF", "1536", "和大期貨", "和大工業股份有限公司"], ["EOF", "1560", "中砂期貨", "中國砂輪企業股份有限公司"],
+  ["MYF", "1565", "精華期貨", "精華光學股份有限公司"], ["OMF", "1565", "小型精華期貨", "精華光學股份有限公司"],
+  ["EPF", "1590", "亞德客-KY期貨", "亞德客國際集團"], ["CSF", "1605", "華新期貨", "華新麗華股份有限公司"],
+  ["VAF", "1608", "華榮期貨", "華榮電線電纜股份有限公司"], ["RJF", "1609", "大亞期貨", "大亞電線電纜股份有限公司"],
+  ["QOF", "1717", "長興期貨", "長興材料工業股份有限公司"], ["EYF", "1718", "中纖期貨", "中國人造纖維股份有限公司"],
+  ["EZF", "1722", "台肥期貨", "台灣肥料股份有限公司"], ["SAF", "1795", "美時期貨", "美時化學製藥股份有限公司"],
+  ["KUF", "1802", "台玻期貨", "台灣玻璃工業股份有限公司"], ["QPF", "1904", "正隆期貨", "正隆股份有限公司"],
+  ["SBF", "1905", "華紙期貨", "中華紙漿股份有限公司"], ["QKF", "1907", "永豐餘期貨", "永豐餘投資控股股份有限公司"],
+  ["OSF", "1909", "榮成期貨", "榮成紙業股份有限公司"], ["CBF", "2002", "中鋼期貨", "中國鋼鐵股份有限公司"],
+  ["FBF", "2006", "東和鋼鐵期貨", "東和鋼鐵企業股份有限公司"], ["FEF", "2027", "大成鋼期貨", "大成不銹鋼工業股份有限公司"],
+  ["FFF", "2049", "上銀期貨", "上銀科技股份有限公司"], ["QMF", "2049", "小型上銀期貨", "上銀科技股份有限公司"],
+  ["FGF", "2059", "川湖期貨", "川湖科技股份有限公司"], ["SVF", "2059", "小型川湖期貨", "川湖科技股份有限公司"],
+  ["FKF", "2105", "正新期貨", "正新橡膠工業股份有限公司"], ["FNF", "2201", "裕隆期貨", "裕隆汽車製造股份有限公司"],
+  ["ODF", "2231", "為升期貨", "為升電裝工業股份有限公司"], ["FQF", "2301", "光寶科期貨", "光寶科技股份有限公司"],
+  ["CCF", "2303", "聯電期貨", "聯華電子股份有限公司"], ["FRF", "2308", "台達電期貨", "台達電子工業股份有限公司"],
+  ["RVF", "2308", "小型台達電期貨", "台達電子工業股份有限公司"], ["FSF", "2312", "金寶期貨", "金寶電子工業股份有限公司"],
+  ["FTF", "2313", "華通期貨", "華通電腦股份有限公司"], ["DHF", "2317", "鴻海期貨", "鴻海精密工業股份有限公司"],
+  ["CUF", "2323", "中環期貨", "中環股份有限公司"], ["CGF", "2324", "仁寶期貨", "仁寶電腦工業股份有限公司"],
+  ["LXF", "2327", "國巨期貨", "國巨股份有限公司"], ["QEF", "2327", "小型國巨期貨", "國巨股份有限公司"],
+  ["KWF", "2328", "廣宇期貨", "廣宇科技股份有限公司"], ["UXF", "2329", "華泰期貨", "華泰電子股份有限公司"],
+  ["CDF", "2330", "台積電期貨", "台灣積體電路製造股份有限公司"], ["QFF", "2330", "小型台積電期貨", "台灣積體電路製造股份有限公司"],
+  ["FVF", "2331", "精英期貨", "精英電腦股份有限公司"], ["FWF", "2332", "友訊期貨", "友訊科技股份有限公司"],
+  ["DIF", "2337", "旺宏期貨", "旺宏電子股份有限公司"], ["QVF", "2338", "光罩期貨", "台灣光罩股份有限公司"],
+  ["FYF", "2340", "台亞期貨", "台亞半導體股份有限公司"], ["FZF", "2344", "華邦電期貨", "華邦電子股份有限公司"],
+  ["OPF", "2345", "智邦期貨", "智邦科技股份有限公司"], ["SEF", "2345", "小型智邦期貨", "智邦科技股份有限公司"],
+  ["GAF", "2347", "聯強期貨", "聯強國際股份有限公司"], ["CWF", "2352", "佳世達期貨", "佳世達科技股份有限公司"],
+  ["DSF", "2353", "宏碁期貨", "宏碁股份有限公司"], ["GCF", "2354", "鴻準期貨", "鴻準精密工業股份有限公司"],
+  ["MBF", "2355", "敬鵬期貨", "敬鵬工業股份有限公司"], ["LQF", "2356", "英業達期貨", "英業達股份有限公司"],
+  ["DJF", "2357", "華碩期貨", "華碩電腦股份有限公司"], ["QRF", "2357", "小型華碩期貨", "華碩電腦股份有限公司"],
+  ["MJF", "2360", "致茂期貨", "致茂電子股份有限公司"], ["VDF", "2360", "小型致茂期貨", "致茂電子股份有限公司"],
+  ["VBF", "2367", "燿華期貨", "燿華電子股份有限公司"], ["RKF", "2368", "金像電期貨", "金像電子股份有限公司"],
+  ["VGF", "2368", "小型金像電期貨", "金像電子股份有限公司"], ["CXF", "2371", "大同期貨", "大同股份有限公司"],
+  ["GHF", "2376", "技嘉期貨", "技嘉科技股份有限公司"], ["SLF", "2376", "小型技嘉期貨", "技嘉科技股份有限公司"],
+  ["GIF", "2377", "微星期貨", "微星科技股份有限公司"], ["GJF", "2379", "瑞昱期貨", "瑞昱半導體股份有限公司"],
+  ["QGF", "2379", "小型瑞昱期貨", "瑞昱半導體股份有限公司"], ["DKF", "2382", "廣達期貨", "廣達電腦股份有限公司"],
+  ["PJF", "2383", "台光電期貨", "台光電子材料股份有限公司"], ["SFF", "2383", "小型台光電期貨", "台光電子材料股份有限公司"],
+  ["GKF", "2385", "群光期貨", "群光電子股份有限公司"], ["QWF", "2388", "威盛期貨", "威盛電子股份有限公司"],
+  ["GLF", "2392", "正崴期貨", "正崴精密工業股份有限公司"], ["GMF", "2393", "億光期貨", "億光電子工業股份有限公司"],
+  ["VIF", "2395", "研華期貨", "研華股份有限公司"], ["GNF", "2401", "凌陽期貨", "凌陽科技股份有限公司"],
+  ["GOF", "2404", "漢唐期貨", "漢唐集成股份有限公司"], ["UZF", "2404", "小型漢唐期貨", "漢唐集成股份有限公司"],
+  ["CYF", "2408", "南亞科期貨", "南亞科技股份有限公司"], ["CHF", "2409", "友達期貨", "友達光電股份有限公司"],
+  ["DLF", "2412", "中華電期貨", "中華電信股份有限公司"], ["VCF", "2421", "建準期貨", "建準電機工業股份有限公司"],
+  ["MKF", "2439", "美律期貨", "美律實業股份有限公司"], ["QTF", "2441", "超豐期貨", "超豐電子股份有限公司"],
+  ["GRF", "2449", "京元電子期貨", "京元電子股份有限公司"], ["DVF", "2454", "聯發科期貨", "聯發科技股份有限公司"],
+  ["PUF", "2454", "小型聯發科期貨", "聯發科技股份有限公司"], ["GUF", "2455", "全新期貨", "全新光電科技股份有限公司"],
+  ["GVF", "2457", "飛宏期貨", "飛宏科技股份有限公司"], ["GWF", "2458", "義隆期貨", "義隆電子股份有限公司"],
+  ["GXF", "2474", "可成期貨", "可成科技股份有限公司"], ["GYF", "2481", "強茂期貨", "強茂股份有限公司"],
+  ["GZF", "2485", "兆赫期貨", "兆赫電子股份有限公司"], ["UTF", "2486", "一詮期貨", "一詮精密工業股份有限公司"],
+  ["HAF", "2489", "瑞軒期貨", "瑞軒科技股份有限公司"], ["HBF", "2492", "華新科期貨", "華新科技股份有限公司"],
+  ["HCF", "2498", "宏達電期貨", "宏達國際電子股份有限公司"], ["HHF", "2515", "中工期貨", "中華工程股份有限公司"],
+  ["HIF", "2520", "冠德期貨", "冠德建設股份有限公司"], ["HLF", "2542", "興富發期貨", "興富發建設股份有限公司"],
+  ["HOF", "2548", "華固期貨", "華固建設股份有限公司"], ["CZF", "2603", "長榮期貨", "長榮海運股份有限公司"],
+  ["HQF", "2605", "新興期貨", "新興航運股份有限公司"], ["QCF", "2606", "裕民期貨", "裕民航運股份有限公司"],
+  ["DAF", "2609", "陽明期貨", "陽明海運股份有限公司"], ["DBF", "2610", "華航期貨", "中華航空股份有限公司"],
+  ["QXF", "2615", "萬海期貨", "萬海航運股份有限公司"], ["HSF", "2618", "長榮航期貨", "長榮航空股份有限公司"],
+  ["PGF", "2633", "台灣高鐵期貨", "台灣高速鐵路股份有限公司"], ["RCF", "2634", "漢翔期貨", "漢翔航空工業股份有限公司"],
+  ["DCF", "2801", "彰銀期貨", "彰化商業銀行股份有限公司"], ["IAF", "2834", "臺企銀期貨", "臺灣中小企業銀行股份有限公司"],
+  ["CJF", "2880", "華南金期貨", "華南金融控股股份有限公司"], ["CEF", "2881", "富邦金期貨", "富邦金融控股股份有限公司"],
+  ["CKF", "2882", "國泰金期貨", "國泰金融控股股份有限公司"], ["LRF", "2883", "凱基金期貨", "凱基金融控股股份有限公司"],
+  ["DNF", "2884", "玉山金期貨", "玉山金融控股股份有限公司"], ["DOF", "2885", "元大金期貨", "元大金融控股股份有限公司"],
+  ["CLF", "2886", "兆豐金期貨", "兆豐金融控股股份有限公司"], ["CMF", "2887", "台新新光金期貨", "台新新光金融控股股份有限公司"],
+  ["DEF", "2890", "永豐金期貨", "永豐金融控股股份有限公司"], ["CNF", "2891", "中信金期貨", "中國信託金融控股股份有限公司"],
+  ["DPF", "2892", "第一金期貨", "第一金融控股股份有限公司"], ["IHF", "2913", "農林期貨", "台灣農林股份有限公司"],
+  ["DWF", "2915", "潤泰全期貨", "潤泰全球股份有限公司"], ["SJF", "3005", "神基期貨", "神基控股股份有限公司"],
+  ["IIF", "3006", "晶豪科期貨", "晶豪科技股份有限公司"], ["IJF", "3008", "大立光期貨", "大立光電股份有限公司"],
+  ["OLF", "3008", "小型大立光期貨", "大立光電股份有限公司"], ["RAF", "3017", "奇鋐期貨", "奇鋐科技股份有限公司"],
+  ["UHF", "3017", "小型奇鋐期貨", "奇鋐科技股份有限公司"], ["IMF", "3019", "亞光期貨", "亞洲光學股份有限公司"],
+  ["IOF", "3034", "聯詠期貨", "聯詠科技股份有限公司"], ["QHF", "3034", "小型聯詠期貨", "聯詠科技股份有限公司"],
+  ["IPF", "3035", "智原期貨", "智原科技股份有限公司"], ["IQF", "3036", "文曄期貨", "文曄科技股份有限公司"],
+  ["IRF", "3037", "欣興期貨", "欣興電子股份有限公司"], ["ITF", "3042", "晶技期貨", "台灣晶技股份有限公司"],
+  ["LBF", "3044", "健鼎期貨", "健鼎科技股份有限公司"], ["LCF", "3045", "台灣大期貨", "台灣大哥大股份有限公司"],
+  ["QQF", "3078", "僑威期貨", "僑威科技股份有限公司"], ["OTF", "3081", "聯亞期貨", "聯亞光電工業股份有限公司"],
+  ["NAF", "3105", "穩懋期貨", "穩懋半導體股份有限公司"], ["QIF", "3105", "小型穩懋期貨", "穩懋半導體股份有限公司"],
+  ["NBF", "3152", "璟德期貨", "璟德電子工業股份有限公司"], ["IXF", "3189", "景碩期貨", "景碩科技股份有限公司"],
+  ["NCF", "3211", "順達期貨", "順達科技股份有限公司"], ["VJF", "3211", "小型順達期貨", "順達科技股份有限公司"],
+  ["PAF", "3227", "原相期貨", "原相科技股份有限公司"], ["DXF", "3231", "緯創期貨", "緯創資通股份有限公司"],
+  ["NDF", "3260", "威剛期貨", "威剛科技股份有限公司"], ["NEF", "3264", "欣銓期貨", "欣銓科技股份有限公司"],
+  ["PXF", "3293", "鈊象期貨", "鈊象電子股份有限公司"], ["PYF", "3293", "小型鈊象期貨", "鈊象電子股份有限公司"],
+  ["PTF", "3324", "雙鴻期貨", "雙鴻科技股份有限公司"], ["ULF", "3324", "小型雙鴻期貨", "雙鴻科技股份有限公司"],
+  ["QLF", "3374", "精材期貨", "精材科技股份有限公司"], ["IYF", "3376", "新日興期貨", "新日興股份有限公司"],
+  ["IZF", "3380", "明泰期貨", "明泰科技股份有限公司"], ["LEF", "3406", "玉晶光期貨", "玉晶光電股份有限公司"],
+  ["QJF", "3406", "小型玉晶光期貨", "玉晶光電股份有限公司"], ["JBF", "3443", "創意期貨", "創意電子股份有限公司"],
+  ["RWF", "3443", "小型創意期貨", "創意電子股份有限公司"], ["DQF", "3481", "群創期貨", "群創光電股份有限公司"],
+  ["PIF", "3529", "力旺期貨", "力旺電子股份有限公司"], ["RSF", "3529", "小型力旺期貨", "力旺電子股份有限公司"],
+  ["QDF", "3532", "台勝科期貨", "台塑勝高科技股份有限公司"], ["JFF", "3533", "嘉澤期貨", "嘉澤端子工業股份有限公司"],
+  ["RFF", "3533", "小型嘉澤期貨", "嘉澤端子工業股份有限公司"], ["OUF", "3552", "同致期貨", "同致電子企業股份有限公司"],
+  ["JMF", "3653", "健策期貨", "健策精密工業股份有限公司"], ["RGF", "3653", "小型健策期貨", "健策精密工業股份有限公司"],
+  ["UMF", "3661", "世芯-KY期貨", "世芯電子股份有限公司"], ["UOF", "3661", "小型世芯-KY期貨", "世芯電子股份有限公司"],
+  ["VEF", "3665", "貿聯-KY期貨", "貿聯控股"], ["VFF", "3665", "小型貿聯-KY期貨", "貿聯控股"],
+  ["JNF", "3673", "TPK-KY期貨", "TPK Holding Co., Ltd."], ["SYF", "3680", "家登期貨", "家登精密工業股份有限公司"],
+  ["SZF", "3680", "小型家登期貨", "家登精密工業股份有限公司"], ["NGF", "3691", "碩禾期貨", "碩禾電子材料股份有限公司"],
+  ["JPF", "3702", "大聯大期貨", "大聯大控股股份有限公司"], ["PSF", "3706", "神達期貨", "神達控股股份有限公司"],
+  ["OZF", "3711", "日月光投控期貨", "日月光投資控股股份有限公司"], ["QBF", "3714", "富采期貨", "富采控股股份有限公司"],
+  ["NIF", "4123", "晟德期貨", "晟德大藥廠股份有限公司"], ["RDF", "4128", "中天期貨", "中天生物科技股份有限公司"],
+  ["PCF", "4162", "智擎期貨", "智擎生技製藥股份有限公司"], ["PDF", "4736", "泰博期貨", "泰博科技股份有限公司"],
+  ["RNF", "4743", "合一期貨", "合一生技股份有限公司"], ["LTF", "4904", "遠傳期貨", "遠傳電信股份有限公司"],
+  ["REF", "4919", "新唐期貨", "新唐科技股份有限公司"], ["JSF", "4938", "和碩期貨", "和碩聯合科技股份有限公司"],
+  ["LUF", "4958", "臻鼎-KY期貨", "臻鼎科技控股股份有限公司"], ["NJF", "5009", "榮剛期貨", "榮剛材料科技股份有限公司"],
+  ["PHF", "5269", "祥碩期貨", "祥碩科技股份有限公司"], ["PNF", "5269", "小型祥碩期貨", "祥碩科技股份有限公司"],
+  ["PZF", "5274", "信驊期貨", "信驊科技股份有限公司"], ["QAF", "5274", "小型信驊期貨", "信驊科技股份有限公司"],
+  ["NLF", "5347", "世界期貨", "世界先進積體電路股份有限公司"], ["NMF", "5371", "中光電期貨", ""],
+  ["RBF", "5388", "中磊期貨", "中磊電子股份有限公司"], ["PEF", "5425", "台半期貨", "台灣半導體股份有限公司"],
+  ["PPF", "5457", "宣德期貨", "宣德科技股份有限公司"], ["NOF", "5483", "中美晶期貨", "中美矽晶製品股份有限公司"],
+  ["JWF", "5534", "長虹期貨", "長虹建設股份有限公司"], ["LVF", "5871", "中租-KY期貨", "中租控股股份有限公司"],
+  ["UEF", "5876", "上海商銀期貨", "上海商業儲蓄銀行股份有限公司"], ["LOF", "5880", "合庫金期貨", "合作金庫金融控股股份有限公司"],
+  ["RPF", "5904", "寶雅期貨", "寶雅國際股份有限公司"], ["RRF", "5904", "小型寶雅期貨", "寶雅國際股份有限公司"],
+  ["JXF", "6005", "群益證期貨", "群益金鼎證券股份有限公司"], ["OEF", "6116", "彩晶期貨", "瀚宇彩晶股份有限公司"],
+  ["NQF", "6121", "新普期貨", "新普科技股份有限公司"], ["UBF", "6139", "亞翔期貨", "亞翔工程股份有限公司"],
+  ["VKF", "6139", "小型亞翔期貨", "亞翔工程股份有限公司"], ["NSF", "6147", "頎邦期貨", "頎邦科技股份有限公司"],
+  ["JZF", "6153", "嘉聯益期貨", "嘉聯益科技股份有限公司"], ["PKF", "6173", "信昌電期貨", "信昌電子陶瓷股份有限公司"],
+  ["KAF", "6176", "瑞儀期貨", "瑞儀光電股份有限公司"], ["PLF", "6182", "合晶期貨", "合晶科技股份有限公司"],
+  ["UCF", "6188", "廣明期貨", "廣明光電股份有限公司"], ["KBF", "6213", "聯茂期貨", "聯茂電子股份有限公司"],
+  ["UVF", "6223", "旺矽期貨", "旺矽科技股份有限公司"], ["UWF", "6223", "小型旺矽期貨", "旺矽科技股份有限公司"],
+  ["KCF", "6239", "力成期貨", "力成科技股份有限公司"], ["ROF", "6245", "立端期貨", "立端科技股份有限公司"],
+  ["MQF", "6257", "矽格期貨", "矽格股份有限公司"], ["LIF", "6269", "台郡期貨", "台郡科技股份有限公司"],
+  ["KDF", "6271", "同欣電期貨", "同欣電子工業股份有限公司"], ["OVF", "6274", "台燿期貨", "台燿科技股份有限公司"],
+  ["KEF", "6278", "台表科期貨", "台灣表面黏著科技股份有限公司"], ["OHF", "6279", "胡連期貨", "胡連精密股份有限公司"],
+  ["KFF", "6282", "康舒期貨", "康舒科技股份有限公司"], ["KGF", "6285", "啟碁期貨", "啟碁科技股份有限公司"],
+  ["UYF", "6290", "良維期貨", "良維科技股份有限公司"], ["OQF", "6414", "樺漢期貨", "樺漢科技股份有限公司"],
+  ["RLF", "6443", "元晶期貨", ""], ["UPF", "6472", "保瑞期貨", "保瑞藥業股份有限公司"],
+  ["UQF", "6472", "小型保瑞期貨", "保瑞藥業股份有限公司"], ["OWF", "6488", "環球晶期貨", "環球晶圓股份有限公司"],
+  ["PBF", "6488", "小型環球晶期貨", "環球晶圓股份有限公司"], ["UFF", "6505", "台塑化期貨", "台塑石化股份有限公司"],
+  ["OXF", "6510", "精測期貨", "中華精測科技股份有限公司"], ["OYF", "6510", "小型精測期貨", "中華精測科技股份有限公司"],
+  ["UGF", "6526", "達發期貨", "達發科技股份有限公司"], ["UIF", "6526", "小型達發期貨", "達發科技股份有限公司"],
+  ["QYF", "6547", "高端疫苗期貨", "高端疫苗生物製劑股份有限公司"], ["PVF", "6669", "緯穎期貨", "緯穎科技服務股份有限公司"],
+  ["PWF", "6669", "小型緯穎期貨", "緯穎科技服務股份有限公司"], ["UUF", "6757", "台灣虎航期貨", "台灣虎航股份有限公司"],
+  ["QZF", "6770", "力積電期貨", "力晶積成電子製造股份有限公司"], ["KIF", "8039", "台虹期貨", "台虹科技股份有限公司"],
+  ["NUF", "8044", "網家期貨", "網路家庭國際資訊股份有限公司"], ["LYF", "8046", "南電期貨", "南亞電路板股份有限公司"],
+  ["QSF", "8046", "小型南電期貨", "南亞電路板股份有限公司"], ["NVF", "8069", "元太期貨", "元太科技工業股份有限公司"],
+  ["PRF", "8086", "宏捷科期貨", "宏捷科技股份有限公司"], ["SKF", "8112", "至上期貨", "至上電子股份有限公司"],
+  ["QUF", "8150", "南茂期貨", "南茂科技股份有限公司"], ["KKF", "8163", "達方期貨", "達方電子股份有限公司"],
+  ["NWF", "8299", "群聯期貨", "群聯電子股份有限公司"], ["QNF", "8299", "小型群聯期貨", "群聯電子股份有限公司"],
+  ["PQF", "8358", "金居期貨", "金居開發股份有限公司"], ["PMF", "8436", "大江期貨", "大江生醫股份有限公司"],
+  ["KLF", "9904", "寶成期貨", "寶成工業股份有限公司"], ["LMF", "9914", "美利達期貨", "美利達工業股份有限公司"],
+  ["MVF", "9938", "百和期貨", "台灣百和工業股份有限公司"], ["KOF", "9939", "宏全期貨", "宏全國際股份有限公司"],
+  ["KPF", "9945", "潤泰新期貨", "潤泰創新國際股份有限公司"], ["RUF", "9958", "世紀鋼期貨", "世紀鋼鐵結構股份有限公司"],
+  ["SWF", "9958", "小型世紀鋼期貨", "世紀鋼鐵結構股份有限公司"], ["NYF", "0050", "元大台灣50ETF期貨", "元大台灣卓越50證券投資信託基金"],
+  ["SRF", "0050", "小型元大台灣50ETF期貨", "元大台灣卓越50證券投資信託基金"], ["VHF", "0052", "富邦科技ETF期貨", "富邦台灣科技指數證券投資信託基金"],
+  ["PFF", "0056", "元大高股息ETF期貨", "元大台灣高股息證券投資信託基金"], ["SSF", "0056", "小型元大高股息ETF期貨", "元大台灣高股息證券投資信託基金"],
+  ["OAF", "006205", "富邦上証ETF期貨", "富邦上証180證券投資信託基金"], ["OBF", "006206", "元大上證50ETF期貨", "元大中國傘型證券投資信託基金之上證50證券投資信託基金"],
+  ["OJF", "00636", "國泰中國A50ETF期貨", "國泰富時中國A50證券投資信託基金"], ["OKF", "00639", "富邦深100ETF期貨", "富邦深証100證券投資信託基金"],
+  ["OOF", "00643", "群益深証中小ETF期貨", "群益深証中小板證券投資信託基金"], ["RZF", "00679B", "元大美債20年ETF期貨", "元大美國政府20年期(以上)債券證券投資信託基金"],
+  ["UKF", "00687B", "國泰20年美債ETF期貨", "國泰20年期(以上)美國公債指數證券投資信託基金"], ["SIF", "00719B", "元大美債1-3ETF期貨", "元大美國政府1至3年期債券ETF基金"],
+  ["URF", "00757", "統一FANG+ETF期貨", "統一NYSE FANG+ ETF證券投資信託基金"], ["USF", "00757", "小型統一FANG+ETF期貨", "統一NYSE FANG+ ETF證券投資信託基金"],
+  ["SQF", "00772B", "中信高評級公司債ETF期貨", "中國信託多元收益債券ETF傘型證券投資信託基金之中國信託10年期以上高評級美元公司債券ETF證券投資信託基金"], ["RIF", "00878", "國泰永續高股息ETF期貨", "國泰台灣高股息傘型證券投資信託基金之台灣ESG永續高股息ETF證券投資信託基金"],
+  ["RXF", "00885", "富邦越南ETF期貨", "富邦富時越南證券投資信託基金"], ["SGF", "00893", "國泰智能電動車ETF期貨", "國泰全球智能電動車ETF證券投資信託基金"],
+  ["SMF", "00919", "群益台灣精選高息ETF期貨", "群益台灣精選高息ETF證券投資信託基金"], ["RYF", "00923", "群益台ESG低碳50ETF期貨", "群益台灣ESG低碳50ETF證券投資信託基金"],
+  ["SNF", "00929", "復華台灣科技優息ETF期貨", "復華台灣科技優息ETF證券投資信託基金"], ["UJF", "00937B", "群益ESG投等債20+ETF期貨", "群益ESG 20年期以上BBB投資等級公司債ETF證券投資信託基金"],
+  ["SUF", "00940", "元大台灣價值高息ETF期貨", "元大臺灣價值高息ETF證券投資信託基金"],
+];
+
+const STOCK_FUTURES_FALLBACK_CONTRACTS: StockFuturesContract[] =
+  STOCK_FUTURES_FALLBACK.map(([code, underlying, name, fullName]) => ({
+    code,
+    underlying,
+    name,
+    fullName,
+  }));
+
+const STOCK_FUTURES_LIST_URL = "https://www.bq888.taifex.com.tw/cht/5/stockMargining";
+const STOCK_FUTURES_TTL_MS = 24 * 60 * 60_000;
+let stockFuturesCache: { contracts: StockFuturesContract[]; fetchedAt: number } | null =
+  null;
+let stockFuturesRefreshInFlight: Promise<StockFuturesContract[]> | null = null;
+let stockFuturesNegativeRetryAt = 0;
+
+/** 解析保證金一覽表 HTML：列格式為序號/英文代碼/標的代號/中文簡稱/
+ * 標的全名/級距/保證金比例…，只取中文簡稱以「期貨」結尾的列
+ * （同頁還有選擇權列，不支援）。 */
+function parseStockMarginingHtml(html: string): StockFuturesContract[] {
+  const stripTags = (cell: string) =>
+    cell
+      .replace(/<[^>]*>/g, "")
+      .replace(/&nbsp;/gi, " ")
+      .replace(/&amp;/gi, "&")
+      .replace(/\s+/g, " ")
+      .trim();
+  const contracts: StockFuturesContract[] = [];
+  const seen = new Set<string>();
+  for (const rowMatch of html.matchAll(/<tr[^>]*>([\s\S]*?)<\/tr>/gi)) {
+    const cells = [...(rowMatch[1] ?? "").matchAll(/<t[dh][^>]*>([\s\S]*?)<\/t[dh]>/gi)].map(
+      (m) => stripTags(m[1] ?? ""),
+    );
+    if (cells.length < 5) continue;
+    const [seq, code, underlying, name, fullName] = cells;
+    if (!seq || !/^\d+$/.test(seq)) continue;
+    if (!code || !/^[A-Z]{3}$/.test(code) || seen.has(code)) continue;
+    if (!underlying || !/^[0-9][0-9A-Z]*$/.test(underlying)) continue;
+    if (!name || !name.endsWith("期貨")) continue;
+    seen.add(code);
+    contracts.push({ code, underlying, name, fullName: fullName ?? "" });
+  }
+  return contracts;
+}
+
+async function refreshStockFutures(): Promise<StockFuturesContract[]> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 20_000);
+  try {
+    const res = await fetch(STOCK_FUTURES_LIST_URL, {
+      signal: controller.signal,
+      headers: {
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
+        Accept: "text/html",
+      },
+    });
+    if (!res.ok) throw new Error(`期交所保證金一覽表回應 ${res.status}`);
+    const contracts = parseStockMarginingHtml(await res.text());
+    // 解析結果太少視為版面改變/抓到錯誤頁，保留舊清單不覆寫。
+    if (contracts.length < 100) throw new Error("期交所保證金一覽表解析結果異常");
+    stockFuturesCache = { contracts, fetchedAt: Date.now() };
+    return contracts;
+  } catch (err) {
+    stockFuturesNegativeRetryAt = Date.now() + 60 * 60_000;
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * 股票期貨清單（每日快取）：有快取先用、過期背景更新；從未抓過才
+ * 等第一次，失敗回內嵌清單（並在一小時後才重試官方頁），搜尋與
+ * 代號解析永遠有清單可用。
+ */
+async function loadStockFutures(): Promise<StockFuturesContract[]> {
+  if (stockFuturesCache) {
+    if (
+      Date.now() - stockFuturesCache.fetchedAt >= STOCK_FUTURES_TTL_MS &&
+      Date.now() >= stockFuturesNegativeRetryAt &&
+      !stockFuturesRefreshInFlight
+    ) {
+      stockFuturesRefreshInFlight = refreshStockFutures()
+        .catch(() => stockFuturesCache?.contracts ?? STOCK_FUTURES_FALLBACK_CONTRACTS)
+        .finally(() => {
+          stockFuturesRefreshInFlight = null;
+        });
+    }
+    return stockFuturesCache.contracts;
+  }
+  if (Date.now() < stockFuturesNegativeRetryAt) {
+    return STOCK_FUTURES_FALLBACK_CONTRACTS;
+  }
+  if (!stockFuturesRefreshInFlight) {
+    stockFuturesRefreshInFlight = refreshStockFutures()
+      .catch(() => STOCK_FUTURES_FALLBACK_CONTRACTS)
+      .finally(() => {
+        stockFuturesRefreshInFlight = null;
+      });
+  }
+  return stockFuturesRefreshInFlight;
+}
+
+/** 同步取得目前清單（快取或內嵌），並在背景觸發每日更新；給
+ * pointValue/錯誤訊息等同步路徑用，不等網路。 */
+function currentStockFutures(): StockFuturesContract[] {
+  if (
+    (!stockFuturesCache ||
+      Date.now() - stockFuturesCache.fetchedAt >= STOCK_FUTURES_TTL_MS) &&
+    Date.now() >= stockFuturesNegativeRetryAt &&
+    !stockFuturesRefreshInFlight
+  ) {
+    void loadStockFutures().catch(() => undefined);
+  }
+  return stockFuturesCache?.contracts ?? STOCK_FUTURES_FALLBACK_CONTRACTS;
+}
+
+function stockFuturesByCode(code: string): StockFuturesContract | null {
+  return currentStockFutures().find((c) => c.code === code) ?? null;
+}
+
+/**
+ * 使用者輸入 → 股票期貨契約：W<代碼>&、W<代碼>、<代碼>（在清單
+ * 內，如 CDF）、<代碼>1!（可帶 TAIFEX: 前綴）、中文簡稱與簡稱
+ * 去「貨」（台積電期貨／台積電期）。查無回 null。
+ */
+function findStockFuturesByInput(
+  input: string,
+  contracts: StockFuturesContract[],
+): StockFuturesContract | null {
+  const byCode = (code: string) => contracts.find((c) => c.code === code) ?? null;
+  const wMatch = input.match(/^W([A-Z]{3})&?$/);
+  if (wMatch?.[1]) return byCode(wMatch[1]);
+  const tvMatch = input.match(/^(?:TAIFEX:)?([A-Z]{3})1?!$/);
+  if (tvMatch?.[1]) return byCode(tvMatch[1]);
+  if (/^[A-Z]{3}$/.test(input)) return byCode(input);
+  const normalized = input.replace(/臺/g, "台");
+  return (
+    contracts.find((c) => {
+      const name = c.name.replace(/臺/g, "台");
+      return normalized === name || normalized === name.replace(/貨$/, "");
+    }) ?? null
+  );
+}
+
+/** 搜尋目錄用的股票期貨 entries（code=WCDF&、market=期交所、
+ * kind=期貨；aliases 含代碼/標的代號/簡稱去貨/標的全名，使
+ * 「台積電期貨」「台積電期」「WCDF&」「CDF」都命中）。 */
+function stockFuturesDirectoryEntries(
+  contracts: StockFuturesContract[],
+): DirectoryEntry[] {
+  return contracts.map((c) => {
+    const baseName = c.name.replace(/^小型/, "").replace(/期貨$/, "");
+    return {
+      code: `W${c.code}&`,
+      name: c.name,
+      market: "期交所" as const,
+      kind: "期貨" as const,
+      aliases: [
+        ...new Set(
+          [c.code, c.underlying, `${baseName}期`, c.name.replace(/貨$/, ""), c.fullName].filter(
+            Boolean,
+          ),
+        ),
+      ],
+    };
+  });
+}
+
+interface TaifexMisQuote {
+  price: number;
+  refPrice: number; // 參考價（漲跌基準）
+  open: number | null;
+  high: number | null;
+  low: number | null;
+  volumeLots: number | null; // 成交量（口）
+  quoteTime: number; // epoch ms
+  contractMonth: string | null; // yyyyMM（DispCName 尾碼推算）
+}
+
+// 期交所 MIS 流量保護＋共用快取：逐契約快取 4 秒（client 盤中
+// 5 秒輪詢，每輪拿到新快照；多畫面共用同一份），失敗指數退避
+// （30 秒起、上限 5 分鐘），退避期間走官方 CSV 最新收盤、刷新
+// 節奏降回 60 秒（見 quoteStaleMs），不硬打可能被擋的來源。
+const TAIFEX_MIS_CACHE_MS = 4_000;
+const taifexMisCache = new Map<string, { quote: TaifexMisQuote; at: number }>();
+const taifexMisInFlight = new Map<string, Promise<TaifexMisQuote>>();
+let taifexMisBackoffUntil = 0;
+let taifexMisFailCount = 0;
+// 股票期貨 KindID 未知：依序試 "1","2","3"，成功者快取下來，
+// 之後只試該值（換盤別 MarketType 仍依目前盤別先試對應值）。
+let taifexMisKindId: string | null = null;
+
+/** DispCName 尾碼 → 合約月份 yyyyMM（台積電期貨2612 → 202612；
+ * 若尾碼已是 6 位 yyyyMM 直接用）。 */
+function contractMonthFromDispName(dispName: string): string | null {
+  const m = dispName.replace(/\s+/g, "").match(/(\d{4}|\d{6})$/);
+  if (!m?.[1]) return null;
+  return m[1].length === 6 ? m[1] : `20${m[1]}`;
+}
+
+/** MIS CTime 解析：可能是 "HH:mm:ss"、含日期字串或 epoch 秒/ms；
+ * 只有時刻時以盤別起始日組裝（夜盤凌晨時刻屬次日）。 */
+function parseTaifexMisTime(raw: string | undefined, session: FuturesSession): number {
+  const text = (raw ?? "").trim();
+  if (/^\d{10,13}$/.test(text)) {
+    const n = Number(text);
+    return text.length === 10 ? n * 1000 : n;
+  }
+  const dateTime = text.match(
+    /(\d{4})[/-](\d{2})[/-](\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?/,
+  );
+  if (dateTime) {
+    const [, y, mo, d, h, mi, sec] = dateTime;
+    return new Date(
+      `${y}-${mo}-${d}T${h}:${mi}:${sec ?? "00"}+08:00`,
+    ).getTime();
+  }
+  const timeOnly = text.match(/(\d{1,2}):(\d{2})(?::(\d{2}))?/);
+  if (timeOnly) {
+    const minutes = Number(timeOnly[1]) * 60 + Number(timeOnly[2]);
+    const seconds = Number(timeOnly[3] ?? 0);
+    // 夜盤跨午夜：凌晨時刻（<05:00）是起始日的次日。
+    const date =
+      session.kind === "night" && minutes < 5 * 60
+        ? isoAddDays(session.startDate, 1)
+        : session.startDate;
+    return zonedEpochMs(date, minutes, "Asia/Taipei") + seconds * 1000;
+  }
+  return Date.now();
+}
+
+async function fetchTaifexMisQuoteOnce(
+  contract: StockFuturesContract,
+  marketType: string,
+  kindId: string,
+  signal: AbortSignal,
+): Promise<TaifexMisQuote | null> {
+  const res = await fetchWithTimeout(
+    "https://mis.taifex.com.tw/futures/api/getQuoteList",
+    signal,
+    6_000,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "User-Agent": CNYES_HEADERS["User-Agent"],
+        Referer: "https://mis.taifex.com.tw/futures/",
+        Accept: "application/json",
+      },
+      body: JSON.stringify({
+        MarketType: marketType,
+        SymbolType: "F",
+        KindID: kindId,
+        CID: contract.code,
+        ExpireMonth: "",
+        RowSize: "全部",
+        PageNo: "",
+        SortColumn: "",
+        AscDesc: "A",
+      }),
+    },
+  );
+  if (!res.ok) throw new Error(`期交所 MIS 回應 ${res.status}`);
+  const json = (await res.json()) as {
+    RtData?: { QuoteList?: Array<Record<string, string | undefined>> };
+  };
+  const rows = (json.RtData?.QuoteList ?? []).filter((row) =>
+    (row.DispCName ?? "").replace(/\s+/g, "").startsWith(contract.name),
+  );
+  if (rows.length === 0) return null;
+  const nowMs = Date.now();
+  const session =
+    futuresSessionAt(nowMs) ?? lastFuturesSession(nowMs) ?? nextFuturesSession(nowMs);
+  const front = session ? frontContractMonth(session.tradingDate) : "";
+  // 選近月列：合約月份等於近月者優先，否則取不早於近月的最小月份，
+  // 再否則取最小月份（DispCName 無尾碼時取第一列）。
+  const withMonth = rows.map((row) => ({
+    row,
+    month: contractMonthFromDispName(row.DispCName ?? ""),
+  }));
+  const sorted = withMonth
+    .slice()
+    .sort((a, b) => (a.month ?? "999999").localeCompare(b.month ?? "999999"));
+  const picked =
+    sorted.find((r) => r.month === front) ??
+    sorted.find((r) => r.month != null && r.month >= front) ??
+    sorted[0];
+  if (!picked) return null;
+  const row = picked.row;
+  const num = (key: string): number | null => {
+    const n = Number((row[key] ?? "").replace(/,/g, "").trim());
+    return Number.isFinite(n) && n > 0 ? n : null;
+  };
+  const bid = num("CBidPrice1");
+  const ask = num("CAskPrice1");
+  const refPrice = num("CRefPrice");
+  const price =
+    num("CLastPrice") ??
+    (bid != null && ask != null ? (bid + ask) / 2 : null) ??
+    refPrice;
+  if (price == null) return null;
+  const diff = Number((row.CDiff ?? "").replace(/,/g, "").trim());
+  const ref = refPrice ?? (Number.isFinite(diff) ? price - diff : null);
+  if (ref == null || ref <= 0) return null;
+  const volumeRaw = Number((row.CTotalVolume ?? "").replace(/,/g, "").trim());
+  return {
+    price,
+    refPrice: ref,
+    open: num("COpenPrice"),
+    high: num("CHighPrice"),
+    low: num("CLowPrice"),
+    volumeLots: Number.isFinite(volumeRaw) && volumeRaw >= 0 ? volumeRaw : null,
+    quoteTime: session
+      ? parseTaifexMisTime(row.CTime, session)
+      : Date.now(),
+    contractMonth: picked.month,
+  };
+}
+
+/**
+ * 期交所 MIS 股票期貨即時報價：MarketType 日盤 "0"、夜盤推測 "1"，
+ * 依目前盤別先試對應值、無資料再試另一個；KindID 依序試
+ * "1","2","3" 並快取成功者。連線層失敗（520/逾時等，可能被擋）
+ * 直接 throw 讓呼叫端退官方 CSV，不逐組合重試硬打。
+ */
+async function getTaifexMisQuote(
+  contract: StockFuturesContract,
+  signal: AbortSignal,
+): Promise<TaifexMisQuote> {
+  const cached = taifexMisCache.get(contract.code);
+  if (cached && Date.now() - cached.at < TAIFEX_MIS_CACHE_MS) return cached.quote;
+  if (Date.now() < taifexMisBackoffUntil) {
+    throw new Error("期交所 MIS 暫時無法取得（退避中）");
+  }
+  const inFlight = taifexMisInFlight.get(contract.code);
+  if (inFlight) return inFlight;
+  const task = (async (): Promise<TaifexMisQuote> => {
+    try {
+      const nowMs = Date.now();
+      const session = futuresSessionAt(nowMs) ?? lastFuturesSession(nowMs);
+      const marketTypes = session?.kind === "night" ? ["1", "0"] : ["0", "1"];
+      const kindIds = taifexMisKindId ? [taifexMisKindId] : ["1", "2", "3"];
+      for (const marketType of marketTypes) {
+        for (const kindId of kindIds) {
+          const quote = await fetchTaifexMisQuoteOnce(
+            contract,
+            marketType,
+            kindId,
+            signal,
+          );
+          if (quote) {
+            taifexMisKindId = kindId;
+            taifexMisCache.set(contract.code, { quote, at: Date.now() });
+            taifexMisFailCount = 0;
+            return quote;
+          }
+        }
+      }
+      throw new Error(`期交所 MIS 查無 ${contract.name} 報價`);
+    } catch (err) {
+      taifexMisFailCount += 1;
+      taifexMisBackoffUntil =
+        Date.now() + Math.min(300_000, 30_000 * 2 ** (taifexMisFailCount - 1));
+      throw err;
+    } finally {
+      taifexMisInFlight.delete(contract.code);
+    }
+  })();
+  taifexMisInFlight.set(contract.code, task);
+  return task;
+}
+
+/**
+ * 股票期貨近月報價組裝：期交所 MIS 即時報價（現價/參考價/當盤
+ * 開高低/量）＋當盤分時快照累積＋期交所官方日 K 歷史（缺日/太舊
+ * 才重抓）。MIS 失敗（可能被擋）退官方每日行情 CSV 最新日盤 bar
+ * 當報價，不假造即時；既有快照比 CSV 最新收盤新（先前 MIS 成功
+ * 過）時保留既有快照不倒退。
+ */
+async function fetchStockFuturesQuote(
+  item: { symbol: string; code: string },
+  existing: QuotePayload | undefined,
+  signal: AbortSignal,
+  opts?: { backfillIntraday?: boolean },
+): Promise<QuotePayload> {
+  void opts; // 股票期貨分時無外部補齊來源，累積在下方組裝時處理。
+  const commodity = item.symbol.replace(/\.TAIFEX$/, "");
+  const contract: StockFuturesContract = stockFuturesByCode(commodity) ?? {
+    code: commodity,
+    underlying: "",
+    name: item.code,
+    fullName: "",
+  };
+  const nowMs = Date.now();
+  const todayIso = taipeiDateFmt.format(new Date(nowMs));
+  const misQuote = await getTaifexMisQuote(contract, signal).catch(() => null);
+
+  // 歷史日 K：缺日/太舊/今日日盤收盤後官方尚未公布時重抓 CSV；
+  // MIS 失敗且無歷史時必抓（fallback 報價就靠它）。
+  let bars = existing?.bars ?? [];
+  let historyDate = existing?.historyDate;
+  let historyRetryAfter = existing?.historyRetryAfter;
+  const lastBar = bars[bars.length - 1];
+  const retryBlocked = historyRetryAfter != null && nowMs < historyRetryAfter;
+  const todayBarMissing =
+    weekdayOfIso(todayIso) >= 1 &&
+    weekdayOfIso(todayIso) <= 5 &&
+    taipeiMinutesOfDay() > 14 * 60 &&
+    (!lastBar || lastBar.date < todayIso);
+  const historyDue =
+    !retryBlocked &&
+    (bars.length < 20 ||
+      !historyDate ||
+      daysBetween(historyDate, todayIso) >= 7 ||
+      (lastBar != null &&
+        hasWeekdayBetween(lastBar.date, todayIso) &&
+        historyDate !== todayIso) ||
+      todayBarMissing ||
+      (misQuote == null && bars.length === 0));
+  let barsRefreshed = false;
+  if (historyDue) {
+    const fresh = await fetchFuturesHistory(commodity, signal).catch(() => null);
+    if (fresh) {
+      bars = fresh;
+      barsRefreshed = true;
+      historyDate = todayIso;
+      const freshLast = bars[bars.length - 1];
+      historyRetryAfter =
+        todayBarMissing && (!freshLast || freshLast.date < todayIso)
+          ? nowMs + 30 * 60_000
+          : undefined;
+    } else {
+      historyRetryAfter = nowMs + (bars.length < 20 ? 5 : 60) * 60_000;
+    }
+  }
+  const closes = bars
+    .map((b) => b.close)
+    .filter((c): c is number => c != null);
+  const week52High = closes.length > 0 ? Math.max(...closes) : null;
+  const week52Low = closes.length > 0 ? Math.min(...closes) : null;
+
+  if (misQuote) {
+    const session = relevantFuturesSession(nowMs, misQuote.quoteTime);
+    const inSession = nowMs >= session.startEpoch && nowMs <= session.endEpoch;
+    // 同一盤舊快照保護：MIS 快照偶爾倒退，現價不退回舊值，
+    // 高/低/量只進不退（比照台指期鉅亨組裝）。
+    const sameSessionExisting =
+      existing?.intraday?.startEpoch === session.startEpoch ? existing : undefined;
+    const quoteIsOlder =
+      sameSessionExisting != null &&
+      misQuote.quoteTime < sameSessionExisting.quoteTime - 5_000;
+    const price = quoteIsOlder ? sameSessionExisting.price : misQuote.price;
+    const quoteTime = quoteIsOlder
+      ? sameSessionExisting.quoteTime
+      : misQuote.quoteTime;
+    const dayHigh =
+      misQuote.high != null && sameSessionExisting?.dayHigh != null
+        ? Math.max(misQuote.high, sameSessionExisting.dayHigh)
+        : (misQuote.high ?? sameSessionExisting?.dayHigh ?? null);
+    const dayLow =
+      misQuote.low != null && sameSessionExisting?.dayLow != null
+        ? Math.min(misQuote.low, sameSessionExisting.dayLow)
+        : (misQuote.low ?? sameSessionExisting?.dayLow ?? null);
+    const volume =
+      misQuote.volumeLots != null && sameSessionExisting?.volume != null
+        ? Math.max(misQuote.volumeLots, sameSessionExisting.volume)
+        : (misQuote.volumeLots ?? sameSessionExisting?.volume ?? null);
+    // 當盤分時累積：盤中用抓取時刻記點，收盤後用報價時間補最後
+    // 一點（比照台指期）。
+    let series: IntradaySeries =
+      existing?.intraday?.startEpoch === session.startEpoch
+        ? existing.intraday
+        : {
+            date: session.startDate,
+            points: [],
+            sessionLabel: session.label,
+            startEpoch: session.startEpoch,
+            endEpoch: session.endEpoch,
+          };
+    if (misQuote.quoteTime >= session.startEpoch - 30 * 60_000 && !quoteIsOlder) {
+      const pointTs = inSession ? nowMs : Math.min(misQuote.quoteTime, session.endEpoch);
+      if (pointTs >= session.startEpoch) {
+        series = {
+          ...series,
+          points: normalizeIntradayPoints(
+            [...series.points, [pointTs, misQuote.price] as [number, number]],
+            session.startDate,
+            TW_SESSION,
+            { startEpoch: session.startEpoch, endEpoch: session.endEpoch },
+          ),
+        };
+      }
+    }
+    const firstPoint = series.points[0];
+    const dayOpen =
+      misQuote.open ??
+      (firstPoint && firstPoint[0] <= session.startEpoch + 10 * 60_000
+        ? firstPoint[1]
+        : (sameSessionExisting?.dayOpen ?? null));
+    // 日盤進行中：今日 bar 以當盤報價疊加；夜盤不覆寫日盤 bar。
+    if (session.kind === "day") {
+      const todayBar: Bar = {
+        date: session.startDate,
+        open: dayOpen,
+        high: dayHigh,
+        low: dayLow,
+        close: price,
+        volume,
+      };
+      const last = bars[bars.length - 1];
+      if (last && last.date === session.startDate) {
+        if (inSession) bars = [...bars.slice(0, -1), todayBar];
+      } else if (!last || session.startDate > last.date) {
+        bars = [...bars, todayBar].slice(-90);
+      }
+    }
+    return {
+      symbol: item.symbol,
+      exchange: "TAIFEX",
+      currency: "TWD",
+      instrumentType: "FUTURE",
+      price,
+      prevClose: misQuote.refPrice,
+      dayOpen,
+      dayHigh,
+      dayLow,
+      volume,
+      week52High: week52High ?? existing?.week52High ?? null,
+      week52Low: week52Low ?? existing?.week52Low ?? null,
+      marketCap: null,
+      quoteTime,
+      bars,
+      source: "taifex",
+      trialPrice: null,
+      contractMonth:
+        misQuote.contractMonth ?? frontContractMonth(session.tradingDate),
+      historyDate,
+      historyRetryAfter,
+      intraday: series,
+      intradayFetchedAt: existing?.intradayFetchedAt,
+    };
+  }
+
+  // MIS 不可用：官方每日行情 CSV 最新日盤 bar 當報價（收盤價、
+  // 報價時間標該日 13:45），不假造即時。
+  const last = bars[bars.length - 1];
+  const prev = bars[bars.length - 2];
+  if (!last || last.close == null) {
+    throw new Error(`${contract.name}報價暫時無法取得`);
+  }
+  const fallbackQuoteTime = zonedEpochMs(last.date, 13 * 60 + 45, "Asia/Taipei");
+  if (existing && existing.quoteTime > fallbackQuoteTime) {
+    // 先前 MIS 成功過的快照比 CSV 收盤新：不倒退。歷史有更新才
+    // 合併回存，否則 throw 保留舊快照與其抓取時間。
+    if (barsRefreshed) {
+      return { ...existing, bars, historyDate, historyRetryAfter };
+    }
+    throw new Error(`${contract.name}即時報價暫時無法取得`);
+  }
+  return {
+    symbol: item.symbol,
+    exchange: "TAIFEX",
+    currency: "TWD",
+    instrumentType: "FUTURE",
+    price: last.close,
+    prevClose: prev?.close ?? null,
+    dayOpen: last.open,
+    dayHigh: last.high,
+    dayLow: last.low,
+    volume: last.volume,
+    week52High,
+    week52Low,
+    marketCap: null,
+    quoteTime: fallbackQuoteTime,
+    bars,
+    source: "taifex",
+    trialPrice: null,
+    contractMonth: frontContractMonth(last.date),
+    historyDate,
+    historyRetryAfter,
+    // 分時保留既有累積點（真實 MIS 點）；沒有就不假造。
+    intraday: existing?.intraday,
+    intradayFetchedAt: existing?.intradayFetchedAt,
   };
 }
 
@@ -1940,8 +2773,10 @@ function isTxAlias(input: string): boolean {
   return TX_ALIASES.has(input);
 }
 
-/** 其他台指期類商品（小台/微台/電子期/金融期）：尚未支援，錯誤訊息明說。 */
+/** 其他台指期類商品（小台/微台/電子期/金融期）：尚未支援，錯誤訊息明說。
+ * 股票期貨代碼（如 CDF、CDF1!）已支援，不在此誤擋。 */
 function isOtherFuturesAlias(input: string): boolean {
+  if (findStockFuturesByInput(input, currentStockFutures())) return false;
   return (
     // MTX/TMF/TE/TF 同時是美股 ticker，不列入（照美股解析）。
     ["MXF", "MXF1!", "TMF1!", "EXF", "FXF", "小台", "微台", "小型台指", "微型台指", "電子期", "金融期"].includes(
@@ -1953,12 +2788,14 @@ function isOtherFuturesAlias(input: string): boolean {
 /**
  * 接受：台股代號（2330、0050、00632R，可帶 .TW/.TWO）、美股 ticker
  * （NVDA、BRK.B → BRK-B）、指數代號（^TWII、^GSPC）、台指期近月
- * （WTX&、TX、台指期）。台股/美股/指數向 Yahoo 驗證、台指期向
- * 鉅亨報價驗證，查不到回傳 null。
+ * （WTX&、TX、台指期）、股票期貨近月（WCDF&、CDF、CDF1!、
+ * 台積電期貨）。台股/美股/指數向 Yahoo 驗證、台指期向鉅亨報價
+ * 驗證、股票期貨向期交所 MIS/官方 CSV 驗證，查不到回傳 null。
  */
 function isSupportedSymbolFormat(input: string): boolean {
   return (
     isTxAlias(input) ||
+    findStockFuturesByInput(input, currentStockFutures()) != null ||
     /^\^[A-Z][A-Z0-9.\-]*$/.test(input) ||
     /^[0-9]{4,6}[A-Z]?(?:\.(TW|TWO))?$/.test(input) ||
     /^[A-Z][A-Z0-9.\-/]*$/.test(input)
@@ -1972,17 +2809,21 @@ function addStockFailureMessage(raw: string, tabKind: string): string {
   if (isTxAlias(input)) {
     return `台指期報價暫時無法取得，未加入，請稍後再試。`;
   }
+  const stockFutures = findStockFuturesByInput(input, currentStockFutures());
+  if (stockFutures) {
+    return `${stockFutures.name}報價暫時無法取得，未加入，請稍後再試。`;
+  }
   if (isOtherFuturesAlias(input)) {
-    return `「${input}」尚未支援：期貨目前只支援台指期近月（輸入 WTX&、TX 或台指期），小台/微台等其他期貨還不能加入。`;
+    return `「${input}」尚未支援：期貨目前支援台指期近月（WTX&、TX、台指期）與股票期貨近月（如 WCDF&、台積電期貨），小台/微台等其他期貨還不能加入。`;
   }
   if (tabKind === "holdings") {
     return isSupportedSymbolFormat(input) && /^[0-9]/.test(input)
-      ? `查無台股代號 ${input}，未加入。庫存清單接受台股代號（如 2330、0050）、名稱搜尋（如輸入「台積」選候選）與台指期（WTX&）。`
-      : `「${input}」無法加入：庫存清單接受台股代號（如 2330、0050）、名稱搜尋（如輸入「台積」選候選）與台指期（WTX&）；美股、指數請加到自選類分頁。`;
+      ? `查無台股代號 ${input}，未加入。庫存清單接受台股代號（如 2330、0050）、名稱搜尋（如輸入「台積」選候選）、台指期（WTX&）與股票期貨（如 WCDF&、台積電期貨）。`
+      : `「${input}」無法加入：庫存清單接受台股代號（如 2330、0050）、名稱搜尋（如輸入「台積」選候選）、台指期（WTX&）與股票期貨（如 WCDF&、台積電期貨）；美股、指數請加到自選類分頁。`;
   }
   return isSupportedSymbolFormat(input)
-    ? `查無代號 ${input}，未加入。目前支援台股代號與名稱搜尋（如 2330、輸入「台積」選候選）、美股 ticker（如 NVDA）、指數代號（如 ^TWII、^GSPC）與台指期近月（WTX&、TX、台指期）。`
-    : `不支援的代號格式「${input}」，未加入。目前支援台股代號與名稱搜尋（如 2330、輸入「台積」選候選）、美股 ticker（如 NVDA）、指數代號（如 ^TWII、^GSPC）與台指期近月（WTX&、TX、台指期）。`;
+    ? `查無代號 ${input}，未加入。目前支援台股代號與名稱搜尋（如 2330、輸入「台積」選候選）、美股 ticker（如 NVDA）、指數代號（如 ^TWII、^GSPC）、台指期近月（WTX&、TX、台指期）與股票期貨近月（如 WCDF&、CDF、台積電期貨）。`
+    : `不支援的代號格式「${input}」，未加入。目前支援台股代號與名稱搜尋（如 2330、輸入「台積」選候選）、美股 ticker（如 NVDA）、指數代號（如 ^TWII、^GSPC）、台指期近月（WTX&、TX、台指期）與股票期貨近月（如 WCDF&、CDF、台積電期貨）。`;
 }
 async function resolveInput(raw: string, signal: AbortSignal): Promise<ResolvedSymbol | null> {
   const input = normalizeSymbolInput(raw);
@@ -2000,6 +2841,27 @@ async function resolveInput(raw: string, signal: AbortSignal): Promise<ResolvedS
       payload,
       isTwStock: false,
     };
+  }
+
+  // 股票期貨近月（WCDF&/WCDF/CDF/CDF1!/台積電期貨/台積電期）：
+  // 期交所 MIS/官方 CSV 報價驗證，查不到不存。放在美股 ticker
+  // 之前，代碼與美股同名時以股票期貨優先（比照台指期 TX）。
+  if (/^(?:W[A-Z]{3}&?|[A-Z]{3}1?!|TAIFEX:[A-Z]{3}1?!|[A-Z]{3})$/.test(input) || /[\u4e00-\u9fff]/.test(input)) {
+    const contracts = await loadStockFutures().catch(
+      () => STOCK_FUTURES_FALLBACK_CONTRACTS,
+    );
+    const contract = findStockFuturesByInput(input, contracts);
+    if (contract) {
+      const symbol = `${contract.code}.TAIFEX`;
+      const code = `W${contract.code}&`;
+      const payload = await fetchStockFuturesQuote(
+        { symbol, code },
+        undefined,
+        signal,
+      ).catch(() => null);
+      if (!payload) return null;
+      return { symbol, code, name: contract.name, payload, isTwStock: false };
+    }
   }
 
   // 指數
@@ -2193,7 +3055,7 @@ function refreshChips(ctx: Ctx, items: ItemRow[], onlyItems = false) {
 // 單一來源失敗保留該來源舊對照，全部失敗保留舊快取、不擋報價。
 // ETF/指數/美股不在公司基本資料裡，讀取時歸「ETF／其他」。
 // 用途：選股資訊列、詳情頁與 widget title 的產業名稱文字（2026-12-14
-// 晚 代表物件不像，3D 載具配件與大 widget 徽章已拿掉）。
+// 晚覺得代表物件不像，3D 載具配件與大 widget 徽章已拿掉）。
 // ---------------------------------------------------------------------------
 
 /** 證交所產業別代碼 → 類別名稱（33 類＋上櫃獨有的文化創意/農業科技/電子商務＋存託憑證）。 */
@@ -2361,8 +3223,8 @@ function industryFor(
   instrumentType: string,
   map: IndustryCachePayload,
 ): IndustryOut {
-  // 台指期沒有產業分類，不標 ETF／其他。
-  if (isTxSymbol(item.symbol) || instrumentType === "FUTURE") {
+  // 期貨沒有產業分類，不標 ETF／其他。
+  if (isFuturesSymbol(item.symbol) || instrumentType === "FUTURE") {
     return { code: null, name: null };
   }
   const isTw = item.symbol.endsWith(".TW") || item.symbol.endsWith(".TWO");
@@ -2405,11 +3267,11 @@ const quoteSchema = z.object({
   fetchedAt: z.string(),
   fromCache: z.boolean(),
   // 報價來源：mis=證交所 MIS、yahoo=Yahoo Finance、tpex=櫃買中心、
-  // cnyes=鉅亨網（台指期）。
-  source: z.enum(["mis", "yahoo", "tpex", "cnyes"]).nullable(),
+  // cnyes=鉅亨網（台指期）、taifex=期交所（股票期貨）。
+  source: z.enum(["mis", "yahoo", "tpex", "cnyes", "taifex"]).nullable(),
   // 盤前試撮價（尚無正式成交時才有值，僅標示用）。
   trialPrice: z.number().nullable(),
-  // 台指期近月合約月份 yyyyMM（顯示「TX 202612」）；其他商品 null。
+  // 期貨近月合約月份 yyyyMM（台指期顯示「TX 202612」）；其他商品 null。
   contractMonth: z.string().nullable(),
   // 今日高/低（3D 全景選股資訊卡的區間位置用；收盤後是最近
   // 交易日的高低，與 price 同一盤）。
@@ -2437,7 +3299,7 @@ const quoteSchema = z.object({
 });
 
 // 清單/詳情表頭用的精簡報價：不帶 K 線 bars（每檔 60 餘根是清單
-// 回應的大宗，多檔約 130KB；K 線與近 20 日改由 getStockBars 在
+// 回應的大宗，23 檔約 130KB；K 線與近 20 日改由 getStockBars 在
 // 切到該分頁時才撈）。spark（近30天收盤）保留給排序。
 const listQuoteSchema = quoteSchema.omit({ bars: true });
 
@@ -2462,6 +3324,9 @@ const itemRowSchema = z.object({
   costPrice: z.number().nullable(),
   currency: z.string(),
   instrumentType: z.string(),
+  // 每點金額（期貨乘數）：台指期 200、股票期貨 100/1000/2000/10000
+  // 依規格、非期貨 1。client 損益/今日影響計算用。
+  pointValue: z.number(),
   // 證交所 33 類產業分類（選股資訊列/詳情頁名稱文字用）；ETF/指數/美股
   // code="ETF"、name="ETF／其他"，查無分類兩者皆 null。
   industry: z.object({
@@ -2504,12 +3369,12 @@ function normalizePayload(p: QuotePayload): QuotePayload {
     ...p,
     currency:
       p.currency ??
-      (p.symbol.endsWith(".TW") || p.symbol.endsWith(".TWO") || isTxSymbol(p.symbol)
+      (p.symbol.endsWith(".TW") || p.symbol.endsWith(".TWO") || isFuturesSymbol(p.symbol)
         ? "TWD"
         : "USD"),
     instrumentType:
       p.instrumentType ??
-      (isTxSymbol(p.symbol) ? "FUTURE" : p.symbol.startsWith("^") ? "INDEX" : "EQUITY"),
+      (isFuturesSymbol(p.symbol) ? "FUTURE" : p.symbol.startsWith("^") ? "INDEX" : "EQUITY"),
   };
 }
 
@@ -2529,7 +3394,7 @@ function normalizePayload(p: QuotePayload): QuotePayload {
  *   昨晚那盤，標的是紐約交易日日期）。
  */
 function intradayOut(payload: QuotePayload): QuoteOut["intraday"] {
-  if (isTxSymbol(payload.symbol)) return txIntradayOut(payload);
+  if (isFuturesSymbol(payload.symbol)) return futuresIntradayOut(payload);
   const session = sessionFor(payload.symbol);
   const now = tzParts(Date.now(), session.timeZone);
   const series = payload.intraday;
@@ -2592,13 +3457,13 @@ function intradayOut(payload: QuotePayload): QuoteOut["intraday"] {
 }
 
 /**
- * 台指期分時顯示判定（讀取時現算）：盤別分開顯示，不把日盤與夜盤
+ * 期貨分時顯示判定（讀取時現算）：盤別分開顯示，不把日盤與夜盤
  * 接成一條。進行中的盤（且報價屬於這一盤）顯示當盤走勢並標
  * 日盤/夜盤；盤與盤之間、週末、假日顯示最近一盤並標日期＋盤別，
  * 不清空；完全沒有分時資料才顯示未開盤空線。x 以該盤全時段為尺
  * （日盤 08:45–13:45、夜盤 15:00–次日 05:00 跨午夜）。
  */
-function txIntradayOut(payload: QuotePayload): QuoteOut["intraday"] {
+function futuresIntradayOut(payload: QuotePayload): QuoteOut["intraday"] {
   const nowMs = Date.now();
   const series = payload.intraday;
   const sessionFields = (s: FuturesSession) => {
@@ -2781,7 +3646,7 @@ function toItemOut(
   const isHoldings = tab.kind === "holdings";
   const instrumentType =
     snap?.payload.instrumentType ??
-    (isTxSymbol(item.symbol) ? "FUTURE" : item.symbol.startsWith("^") ? "INDEX" : "EQUITY");
+    (isFuturesSymbol(item.symbol) ? "FUTURE" : item.symbol.startsWith("^") ? "INDEX" : "EQUITY");
   return {
     id: item.id,
     tabId: item.tabId,
@@ -2790,8 +3655,9 @@ function toItemOut(
     name: item.name,
     shares: isHoldings ? item.shares : null,
     costPrice: isHoldings ? item.costPrice : null,
-    currency: snap?.payload.currency ?? (item.symbol.endsWith(".TW") || item.symbol.endsWith(".TWO") || isTxSymbol(item.symbol) || item.symbol === "^TWII" || item.symbol === "^TWOII" || item.symbol === "^TFNI" ? "TWD" : "USD"),
+    currency: snap?.payload.currency ?? (item.symbol.endsWith(".TW") || item.symbol.endsWith(".TWO") || isFuturesSymbol(item.symbol) || item.symbol === "^TWII" || item.symbol === "^TWOII" || item.symbol === "^TFNI" ? "TWD" : "USD"),
     instrumentType,
+    pointValue: pointValueForSymbolName(item.symbol, item.name),
     industry: industryFor(item, instrumentType, industryMap),
     quote: snap
       ? toQuoteOut(snap.payload, snap.fetchedAt.getTime() < staleCutoff, snap.fetchedAt.getTime())
@@ -3016,10 +3882,11 @@ async function buildWidgetSummary(ctx: Ctx): Promise<WidgetSummaryOut> {
   for (const s of stocks) {
     const isFuture = s.instrumentType === "FUTURE";
     if (s.shares == null || (s.shares <= 0 && !isFuture) || s.shares === 0 || !s.quote) continue;
-    // 期貨今日損益 = 口數（帶多空號）× 點數變化 × 200 元/點；
-    // 保證金未知，不進昨收總市值分母、不假造市值權重。
+    // 期貨今日損益 = 口數（帶多空號）× 點數變化 × 乘數（台指期
+    // 200、股票期貨依規格，見 pointValue）；保證金未知，不進昨收
+    // 總市值分母、不假造市值權重。
     const contribution =
-      s.quote.change != null ? s.shares * s.quote.change * (isFuture ? 200 : 1) : 0;
+      s.quote.change != null ? s.shares * s.quote.change * s.pointValue : 0;
     todayPnl += contribution;
     if (!isFuture && s.quote.prevClose != null) prevValue += s.shares * s.quote.prevClose;
     if (!latestQuoteTime || s.quote.quoteTime > latestQuoteTime) {
@@ -3119,7 +3986,7 @@ interface NewsCachePayload {
   // 焦點快訊（CMoney 研究員）快取，與 RSS 共用 news_cache 單列；
   // 兩邊刷新時互相保留對方欄位，不覆寫。
   focus?: FocusCache;
-  // 金十快訊快取（抓取邏輯在 jin10.ts），同樣互相保留不覆寫。
+  // 快訊快取（公開版 stub，見 jin10.ts），同樣互相保留不覆寫。
   jin10?: Jin10Cache;
 }
 
@@ -3437,10 +4304,10 @@ const jin10ResponseSchema = z.object({
 type Jin10ResponseOut = z.infer<typeof jin10ResponseSchema>;
 
 /**
- * 取得金十快訊：快取 3 分鐘內直接回傳；過期（或 force 下拉刷新）才抓
- * （抓取邏輯在 jin10.ts）。失敗指數退避（30 秒起、上限 5 分鐘）並
+ * 取得快訊（公開版 stub 回空清單）：快取 3 分鐘內直接回傳；過期（或 force 下拉刷新）才抓
+ * （公開版 stub）。失敗指數退避（30 秒起、上限 5 分鐘）並
  * 保留舊快取顯示先前內容；寫回時保留 RSS 與焦點快訊欄位不覆寫。
- * 只在開啟金十分類/下拉時呼叫，不排程背景抓。
+ * 只在開啟該分類/下拉時呼叫，不排程背景抓。
  */
 async function buildJin10Response(ctx: Ctx, force: boolean): Promise<Jin10ResponseOut> {
   const db = ctx.db<typeof schema>();
@@ -3657,14 +4524,12 @@ type NewsResponseOut = z.infer<typeof newsResponseSchema>;
 
 /** 持股英文別名（英文來源標題用），依台股代號對照。 */
 const HOLDING_ALIASES: Record<string, string[]> = {
-  // 範例：依自己的持股增刪英文別名。
   "2317": ["foxconn", "hon hai"],
   "2330": ["tsmc", "taiwan semiconductor"],
 };
 
 /** 持股中文簡稱（新聞常寫簡稱而非全名），依台股代號對照。 */
 const HOLDING_NAME_VARIANTS: Record<string, string[]> = {
-  // 範例：依自己的持股增刪中文簡稱。
   "0050": ["台灣50"],
 };
 
@@ -3763,8 +4628,8 @@ async function buildNewsResponse(ctx: Ctx, force: boolean): Promise<NewsResponse
 interface DirectoryEntry {
   code: string;
   name: string;
-  market: "上市" | "上櫃";
-  kind: "股票" | "ETF";
+  market: "上市" | "上櫃" | "期交所";
+  kind: "股票" | "ETF" | "期貨";
   aliases: string[];
 }
 
@@ -3912,7 +4777,8 @@ function pickDirectoryString(rec: Record<string, unknown>, fields: string[]): st
 
 async function fetchDirectorySource(source: DirectorySourceDef): Promise<DirectoryEntry[]> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 15_000);
+  // 官方目錄偶爾慢，逾時放寬到 30 秒避免整批來源漏抓。
+  const timer = setTimeout(() => controller.abort(), 30_000);
   try {
     const res = await fetch(source.url, {
       signal: controller.signal,
@@ -3950,7 +4816,10 @@ async function fetchDirectorySource(source: DirectorySourceDef): Promise<Directo
 }
 
 async function refreshDirectory(): Promise<DirectoryEntry[]> {
-  const results = await Promise.allSettled(DIRECTORY_SOURCES.map(fetchDirectorySource));
+  const [results, stockFutures] = await Promise.all([
+    Promise.allSettled(DIRECTORY_SOURCES.map(fetchDirectorySource)),
+    loadStockFutures().catch(() => STOCK_FUTURES_FALLBACK_CONTRACTS),
+  ]);
   const seen = new Set<string>();
   const entries: DirectoryEntry[] = [];
   for (const result of results) {
@@ -3962,11 +4831,24 @@ async function refreshDirectory(): Promise<DirectoryEntry[]> {
       entries.push(entry);
     }
   }
+  // 股票期貨 entries（期交所保證金一覽表，每日快取＋內嵌 fallback）。
+  for (const entry of stockFuturesDirectoryEntries(stockFutures)) {
+    const key = `${entry.market}:${entry.code}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    entries.push(entry);
+  }
   if (entries.length === 0) {
     directoryNegativeRetryAt = Date.now() + 5 * 60_000;
     return directoryCache?.entries ?? [];
   }
-  directoryCache = { entries, fetchedAt: Date.now() };
+  // 有來源失敗時目錄不完整：把 fetchedAt 往回撥，10 分鐘後背景重抓，
+  // 不要讓缺漏的目錄被快取一整天。
+  const complete = results.every((r) => r.status === "fulfilled" && r.value.length > 0);
+  directoryCache = {
+    entries,
+    fetchedAt: complete ? Date.now() : Date.now() - DIRECTORY_TTL_MS + 10 * 60_000,
+  };
   return entries;
 }
 
@@ -4159,7 +5041,7 @@ export const Actions = {
 
   listTabItems: defineAction({
     description:
-      "列出某分頁的全部股票與報價快照（立即回傳、不等外部抓取；stale=true 表示快照已過期（台股盤中 4 秒、其餘 60 秒），client 應背景呼叫 refreshTabQuotes（force=false）更新）。",
+      "列出某分頁的全部股票與報價快照（立即回傳、不等外部抓取；stale=true 表示快照已過期（台股/期貨盤中 4 秒、其餘 60 秒），client 應背景呼叫 refreshTabQuotes（force=false）更新）。",
     request: z.object({ tabId: z.number().int() }),
     response: z.object({
       tab: tabSchema.nullable(),
@@ -4191,7 +5073,7 @@ export const Actions = {
 
   refreshTabQuotes: defineAction({
     description:
-      "重新抓取某分頁股票的最新報價。force=true（預設，下拉刷新）全部重抓；force=false（盤中每 5 秒自動更新）只抓已過期的檔（台股/台指期盤中門檻 4 秒、美股與非盤中 60 秒，失敗退避中的檔跳過）。",
+      "重新抓取某分頁股票的最新報價。force=true（預設，下拉刷新）全部重抓；force=false（盤中每 5 秒自動更新）只抓已過期的檔（台股/期貨盤中門檻 4 秒、美股與非盤中 60 秒，失敗退避中的檔跳過）。",
     request: z.object({ tabId: z.number().int(), force: z.boolean().optional() }),
     response: z.object({
       items: z.array(itemRowSchema),
@@ -4366,7 +5248,7 @@ export const Actions = {
 
   refreshStockQuote: defineAction({
     description:
-      "重新抓取單一分頁項目的最新報價（詳情頁背景更新用）。force=false 只在快照過期時抓（台股/台指期盤中門檻 4 秒、其餘 60 秒）；預設強制抓。",
+      "重新抓取單一分頁項目的最新報價（詳情頁背景更新用）。force=false 只在快照過期時抓（台股/期貨盤中門檻 4 秒、其餘 60 秒）；預設強制抓。",
     request: z.object({ itemId: z.number().int(), force: z.boolean().optional() }),
     response: okResponse,
     async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
@@ -4412,7 +5294,7 @@ export const Actions = {
         currency: snap?.payload.currency ?? "TWD",
         instrumentType:
           snap?.payload.instrumentType ??
-          (isTxSymbol(item.symbol) ? "FUTURE" : item.symbol.startsWith("^") ? "INDEX" : "EQUITY"),
+          (isFuturesSymbol(item.symbol) ? "FUTURE" : item.symbol.startsWith("^") ? "INDEX" : "EQUITY"),
         stale: !snap || snap.fetchedAt.getTime() < Date.now() - 60_000,
       };
     },
@@ -4450,7 +5332,7 @@ export const Actions = {
   }),
 
   searchStocks: defineAction({
-    description: "以中文名稱片段、英文簡稱或代號片段模糊搜尋台股（上市+上櫃+ETF），回傳候選名稱/代號/市場別供新增股票時點選；目錄來源失敗時回空清單。",
+    description: "以中文名稱片段、英文簡稱或代號片段模糊搜尋台股（上市+上櫃+ETF）與股票期貨（如台積電期貨、WCDF&、CDF），回傳候選名稱/代號/市場別供新增時點選；目錄來源失敗時仍回股票期貨候選。",
     request: z.object({ query: z.string().trim().min(1).max(30) }),
     response: z.object({
       results: z.array(
@@ -4463,7 +5345,15 @@ export const Actions = {
       ),
     }),
     async handler(_ctx, args) {
-      const entries = await loadDirectory().catch(() => []);
+      let entries = await loadDirectory().catch(() => []);
+      // 目錄快取尚無期貨 entries（來源失敗/舊快取）時補上股票期貨，
+      // 搜尋「台積電期貨」「WCDF&」「CDF」永遠有候選。
+      if (!entries.some((e) => e.kind === "期貨")) {
+        const contracts = await loadStockFutures().catch(
+          () => STOCK_FUTURES_FALLBACK_CONTRACTS,
+        );
+        entries = [...entries, ...stockFuturesDirectoryEntries(contracts)];
+      }
       return {
         results: searchDirectory(entries, args.query).map(({ code, name, market, kind }) => ({
           code,
@@ -4476,7 +5366,7 @@ export const Actions = {
   }),
 
   addStock: defineAction({
-    description: "把台股代號、美股 ticker、指數代號或台指期近月（WTX&、TX、台指期）加入指定分頁；向來源驗證，查不到不儲存，同分頁重複會擋下。庫存清單接受台股持股與台指期部位，美股/指數只能加自選類分頁。",
+    description: "把台股代號、美股 ticker、指數代號、台指期近月（WTX&、TX、台指期）或股票期貨近月（WCDF&、CDF、台積電期貨）加入指定分頁；向來源驗證，查不到不儲存，同分頁重複會擋下。庫存清單接受台股持股與期貨部位（台指期/股票期貨），美股/指數只能加自選類分頁。",
     request: z.object({
       tabId: z.number().int(),
       code: z.string().trim().min(1).max(15),
@@ -4501,8 +5391,8 @@ export const Actions = {
         clearTimeout(timer);
       }
       if (!resolved) throw new Error(addStockFailureMessage(args.code, tab.kind));
-      if (tab.kind === "holdings" && !resolved.isTwStock && !isTxSymbol(resolved.symbol)) {
-        throw new Error("庫存清單接受台股代號與台指期；美股、指數請加到自選類分頁");
+      if (tab.kind === "holdings" && !resolved.isTwStock && !isFuturesSymbol(resolved.symbol)) {
+        throw new Error("庫存清單接受台股代號、台指期與股票期貨；美股、指數請加到自選類分頁");
       }
       const items = await loadItems(db, tab.id);
       const existing = items.find((i) => i.symbol === resolved.symbol);
@@ -4601,7 +5491,7 @@ export const Actions = {
   }),
 
   setHolding: defineAction({
-    description: "設定或清除庫存清單的持股/部位：股票為股數與成本價，台指期為口數（正=多單、負=空單）與進場點數（兩者皆空表示清除）。",
+    description: "設定或清除庫存清單的持股/部位：股票為股數與成本價，期貨（台指期/股票期貨）為口數（正=多單、負=空單）與進場點數（兩者皆空表示清除）。",
     request: z.object({
       itemId: z.number().int(),
       shares: z.number().int().min(-100_000_000).max(100_000_000).nullable(),
@@ -4618,8 +5508,8 @@ export const Actions = {
       if (!item) throw new Error("找不到這支股票");
       const [tab] = await db.select().from(schema.tabs).where(eq(schema.tabs.id, item.tabId)).limit(1);
       if (tab?.kind !== "holdings") throw new Error("自選類分頁不設定持股與損益");
-      if (args.shares != null && args.shares < 0 && !isTxSymbol(item.symbol)) {
-        throw new Error("只有台指期部位可以用負口數表示空單");
+      if (args.shares != null && args.shares < 0 && !isFuturesSymbol(item.symbol)) {
+        throw new Error("只有期貨部位可以用負口數表示空單");
       }
       await db
         .update(schema.tabItems)
@@ -4712,7 +5602,7 @@ export const Actions = {
 
   getJin10News: defineAction({
     description:
-      "取得金十快訊（金十數據即時快訊，繁體）：快取 3 分鐘，開啟分類時過期才抓，force=true 下拉刷新重抓；合併累積最近 80 則，重要快訊標記 important，抓取失敗退避並回傳舊快取與錯誤。",
+      "取得快訊（公開版 stub 固定回空清單）。",
     request: z.object({ force: z.boolean().default(false) }),
     response: jin10ResponseSchema,
     async handler(ctx, args): Promise<Jin10ResponseOut> {
@@ -4822,7 +5712,7 @@ export const Actions = {
 
   accumulateIntraday: defineAction({
     description:
-      "盤中定時累積分時線：台股/美股/台指期（日盤與夜盤）交易時段內每 5 分鐘由排程呼叫，刷新所有分頁股票報價並累積當日分時點（沒開 app 也能從開盤累積，盤中開啟即有完整今日線）；非交易時段只修復分時有缺口的股票（Yahoo/鉅亨分時補齊，收盤後把當日缺段補滿），無缺口直接略過。",
+      "盤中定時累積分時線：台股/美股/期貨（台指期與股票期貨，日盤與夜盤）交易時段內每 5 分鐘由排程呼叫，刷新所有分頁股票報價並累積當日分時點（沒開 app 也能從開盤累積，盤中開啟即有完整今日線）；非交易時段只修復分時有缺口的股票（Yahoo/鉅亨分時補齊，收盤後把當日缺段補滿），無缺口直接略過。",
     request: z.object({}),
     response: z.object({ ok: z.literal(true), refreshed: z.number() }),
     async handler(ctx): Promise<{ ok: true; refreshed: number }> {
@@ -4853,10 +5743,10 @@ export const Actions = {
       // 交易時段內的市場：整批刷新累積；非交易時段的市場：只挑
       // 分時有缺口且補齊節流已到的檔修復（收盤後/週末把缺段補滿，
       // 無缺口不打任何外部請求）。
-      const txActive = futuresSessionAt(nowMs) != null;
+      const futuresActive = futuresSessionAt(nowMs) != null;
       const activeItems = allItems.filter((item) =>
-        isTxSymbol(item.symbol)
-          ? txActive
+        isFuturesSymbol(item.symbol)
+          ? futuresActive
           : sessionFor(item.symbol) === TW_SESSION
             ? twActive
             : usActive,
@@ -4880,8 +5770,9 @@ export const Actions = {
         };
         const candidates = inactiveItems.filter((item) =>
           // 台指期盤與盤之間都可修復最近一盤的缺口（intradayBackfillDue
-          // 內有 10 分鐘節流，不會反覆打鉅亨）。
-          isTxSymbol(item.symbol) ? true : inRepairWindow(sessionFor(item.symbol)),
+          // 內有 10 分鐘節流，不會反覆打鉅亨；股票期貨無補齊來源，
+          // intradayBackfillDue 回 false，不會被選入修復）。
+          isFuturesSymbol(item.symbol) ? true : inRepairWindow(sessionFor(item.symbol)),
         );
         if (candidates.length > 0) {
           const { quotes } = await loadSnapshots(db, {

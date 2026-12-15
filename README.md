@@ -93,13 +93,13 @@ Muse 目前沒有「從 GitHub 一鍵安裝 Space」的功能；安裝與更新�
 
 ## Chrome Extension（Moonshot）
 
-repo 另含純本機的 Chrome extension 版 **Moonshot**（`extension/` 目錄），與 Muse Space 前後端版共存、共用同一套 UI，資料層完全分離：分頁與持股只存瀏覽器 IndexedDB，沒有後端、不上傳。功能含台股／美股／指數／台指期即時報價、名稱模糊搜尋、3D 海空全景、庫存損益（含台指期多空口數與進場點數）、JSON 匯入匯出（可帶股數與成本），以及 popup 的「天氣版」簡化模式（漲跌%＋溫度趨勢線、暖橘／冷藍配色，按 `H` 切換，記住最後使用的版面）。第一版不含新聞與三大法人。詳見 [extension/README.md](extension/README.md)，隱私政策見 [extension/store/PRIVACY.md](extension/store/PRIVACY.md)。
+repo 另含純本機的 Chrome extension 版 **Moonshot**（`extension/` 目錄），與 Muse Space 前後端版共存、共用同一套 UI，資料層完全分離：分頁與持股只存瀏覽器 IndexedDB，沒有後端、不上傳。功能含台股／美股／指數／台指期／股票期貨即時報價、名稱模糊搜尋、3D 海空全景、庫存損益（含台指期多空口數與進場點數）、JSON 匯入匯出（可帶股數與成本），以及 popup 的「天氣版」簡化模式（漲跌%＋溫度趨勢線、暖橘／冷藍配色，按 `H` 切換，記住最後使用的版面）。第一版不含新聞與三大法人。詳見 [extension/README.md](extension/README.md)，隱私政策見 [extension/store/PRIVACY.md](extension/store/PRIVACY.md)。
 
 下載與載入：
 
-- 正式版 zip 將附在 GitHub Release，最新版固定連結（預留）：https://github.com/KocaMio/stock-watchlist/releases/latest/download/moonshot-extension.zip
+- 正式版 zip 附在 GitHub Release，最新版固定連結：https://github.com/KocaMio/stock-watchlist/releases/latest/download/moonshot-extension.zip
 - 或自行建置：`cd extension && bun install && bun run build`，輸出 `extension/dist/`。
-- Chrome 開 `chrome://extensions`，開啟「開發者模式」，「載入未封裝項目」選擇解壓後的目錄（或 `extension/dist/`），點工具列 Moonshot 圖示開啟 popup；popup 頂部可開側邊欄或完整分頁。
+- Chrome 開 `chrome://extensions`，開啟「開發者模式」，「載入未封裝項目」選擇解壓後的 `dist/` 目錄（自行建置則選 `extension/dist/`），點工具列 Moonshot 圖示開啟 popup；popup 頂部可開側邊欄或完整分頁。
 
 ## 授權
 

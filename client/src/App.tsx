@@ -29,6 +29,7 @@ type SortPref,
 } from "./sort";
 import {
 computePnl,
+contractMonthLabel,
 fmtInt,
 fmtPct,
 fmtPrice,
@@ -37,6 +38,7 @@ fmtQuotePrice,
 fmtQuoteTime,
 fmtSignedInt,
 quoteSourceLabel,
+stockPointValue,
 trendClass,
 unitLabel,
 type StockRow,
@@ -180,6 +182,7 @@ export function App() {
                 costPrice: null,
                 currency: "TWD",
                 instrumentType: "EQUITY",
+                pointValue: 1,
                 industry: { code: null, name: null },
                 quote: null,
               },
@@ -444,7 +447,7 @@ function Overview({
     let pnlTotal = 0;
     let count = 0;
     for (const s of stocks) {
-      const pnl = computePnl(s.shares, s.costPrice, s.quote?.price, s.instrumentType);
+      const pnl = computePnl(s.shares, s.costPrice, s.quote?.price, s.instrumentType, stockPointValue(s));
       if (pnl) {
         // 期貨損益納入總損益；市值/總成本只計股票（期貨保證金未知）。
         pnlTotal += pnl.pnl;
@@ -840,8 +843,8 @@ function Overview({
         {activeTab && itemsQuery.data && stocks.length === 0 && (
           <p className="py-10 text-center text-[var(--dim)]">
             {isHoldings
-              ? "清單是空的。用上方欄位輸入台股代號加入第一支股票。"
-              : "這個分頁還沒有股票。輸入台股代號（如 2330、0050）、美股 ticker（如 NVDA）、指數代號（如 ^TWII）或台指期（WTX&、TX）加入。"}
+              ? "清單是空的。用上方欄位輸入台股代號或股票期貨（如 WCDF&、台積電期貨）加入第一筆。"
+              : "這個分頁還沒有股票。輸入台股代號（如 2330、0050）、美股 ticker（如 NVDA）、指數代號（如 ^TWII）、台指期（WTX&、TX）或股票期貨（如 WCDF&、台積電期貨）加入。"}
           </p>
         )}
 
@@ -1165,7 +1168,7 @@ function AddStockBar({ tab }: { tab: TabInfo }) {
             return;
           }
           // 中文名稱輸入按 Enter：有候選就加入第一候選，不走代號驗證報錯
-          // （台指期等期貨別名除外，照原流程）。
+          // （台指期別名除外，照原流程；股票期貨名稱候選即 WCDF&）。
           const rawValue = code.trim();
           const firstSuggestion = suggestions[0];
           if (
@@ -1179,7 +1182,7 @@ function AddStockBar({ tab }: { tab: TabInfo }) {
           const value = code.trim();
           if (!value) {
             setNoticeIsError(true);
-            setNotice(isHoldings ? "請先輸入台股代號或名稱" : "請先輸入台股代號/名稱、美股 ticker 或指數代號");
+            setNotice(isHoldings ? "請先輸入台股代號、名稱或股票期貨（如 WCDF&）" : "請先輸入台股代號/名稱、美股 ticker、指數代號或期貨（如 WTX&、WCDF&）");
             return;
           }
           add.mutate(value);
@@ -1194,7 +1197,7 @@ function AddStockBar({ tab }: { tab: TabInfo }) {
           aria-expanded={suggestOpen}
           aria-controls="add-stock-suggestions"
           className="min-w-0 flex-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-base outline-none focus:border-[var(--accent)]"
-          placeholder={isHoldings ? "輸入代號或名稱，例如 2330 / 台積" : "例如 2330 / 台積 / NVDA / ^TWII / WTX&"}
+          placeholder={isHoldings ? "輸入代號或名稱，例如 2330 / 台積 / WCDF&" : "例如 2330 / 台積 / NVDA / ^TWII / WTX& / WCDF&"}
           autoComplete="off"
           autoCapitalize="characters"
           value={code}
@@ -1239,7 +1242,7 @@ function AddStockBar({ tab }: { tab: TabInfo }) {
                   <span className="font-mono text-[var(--dim)]">{item.code}</span>
                   <span className="ml-auto shrink-0 rounded-full border border-[var(--border)] px-2 py-0.5 text-xs text-[var(--dim)]">
                     {item.market}
-                    {item.kind === "ETF" ? " ETF" : ""}
+                    {item.kind !== "股票" ? ` ${item.kind}` : ""}
                   </span>
                 </button>
               </li>
@@ -1322,7 +1325,7 @@ function StockCard({
   const [removing, setRemoving] = useState(false);
   const quote = stock.quote;
   const pnl = showPnl
-    ? computePnl(stock.shares, stock.costPrice, quote?.price, stock.instrumentType)
+    ? computePnl(stock.shares, stock.costPrice, quote?.price, stock.instrumentType, stockPointValue(stock))
     : null;
 
   // 左滑露出右側操作按鈕（庫存：編輯＋移除；其他分頁：移除），取代原本
@@ -1558,7 +1561,9 @@ function StockCard({
               <>
                 {fmtQuoteTime(quote.quoteTime)}
                 {quoteSourceLabel(quote.source) && <> · {quoteSourceLabel(quote.source)}</>}
-                {quote.contractMonth && <> · TX {quote.contractMonth}</>}
+                {contractMonthLabel(stock.symbol, quote.contractMonth) && (
+                  <> · {contractMonthLabel(stock.symbol, quote.contractMonth)}</>
+                )}
                 {quote.trialPrice != null && (
                   <span className="text-[var(--warn)]"> · 試撮 {fmtPrice(quote.trialPrice)}</span>
                 )}
@@ -1576,7 +1581,11 @@ function StockCard({
                     <span className="text-[var(--text)]">{fmtInt(Math.abs(stock.shares ?? 0))} 口</span>
                   </span>
                   <span>
-                    進場 <span className="text-[var(--text)]">{fmtInt(stock.costPrice)} 點</span>
+                    進場{" "}
+                    <span className="text-[var(--text)]">
+                      {fmtQuotePrice(stock.costPrice, stock.instrumentType, stock.symbol)} 點
+                    </span>
+                    <span>（{fmtInt(stockPointValue(stock))} 元/點）</span>
                   </span>
                   <span className={trendClass(pnl.pnl)}>損益 {fmtSignedInt(pnl.pnl)}</span>
                 </>
@@ -1609,13 +1618,13 @@ function StockCard({
             </div>
             <div className="w-[112px] shrink-0 text-right sm:w-[128px]">
               <div className={`whitespace-nowrap font-mono text-lg font-bold leading-tight sm:text-xl ${trendClass(quote.change)}`}>
-                {fmtQuotePrice(quote.price, stock.instrumentType)}
+                {fmtQuotePrice(quote.price, stock.instrumentType, stock.symbol)}
                 <span className="ml-1 align-middle text-[10px] font-normal text-[var(--dim)]">
                   {unitLabel(stock.currency, stock.instrumentType)}
                 </span>
               </div>
               <div className={`font-mono text-xs ${trendClass(quote.change)}`}>
-                {fmtQuoteChange(quote.change, stock.instrumentType)} {fmtPct(quote.changePct)}
+                {fmtQuoteChange(quote.change, stock.instrumentType, stock.symbol)} {fmtPct(quote.changePct)}
               </div>
             </div>
           </>

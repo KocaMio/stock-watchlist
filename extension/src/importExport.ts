@@ -4,13 +4,24 @@
 // 我們匯出的格式保留同骨架，額外加分頁 name/type/hidden 與每檔的
 // code/shares/cost 可選欄位；匯入另接受 costPrice/avgCost 平均成本別名，
 // 以及 totalCost 總成本（搭配 shares 自動換算平均成本）。
-// 台指期部位：shares=口數（正多負空）、cost=進場點數，匯出另附明確欄位
-// contracts/entryPrice，匯入兩種寫法都接受。股票名稱不進 JSON：
+// 期貨部位（台指期/股票期貨）：shares=口數（正多負空）、cost=進場價，
+// 匯出另附明確欄位 contracts/entryPrice，匯入兩種寫法都接受；
+// 股票期貨 id/symbol 為 W<代碼>&（如 WCDF&），匯入另接受 CDF 等寫法。
+// 股票名稱不進 JSON：
 // 匯出不寫、匯入忽略
 // 輸入中的股票 name，名稱一律由代號查詢/報價帶出，使用者不能改名。
 // 無法辨識的商品（例如 WGT00）保留為 unknown 項目並顯示代號本身，
 // 不默默丟掉，匯出時原樣還原。
-import { INDEX_NAMES, TX_SYMBOL, isTxAlias, isTxSymbol, isUnknownSymbol, normalizeSymbolInput } from "./quotes";
+import {
+  INDEX_NAMES,
+  TX_SYMBOL,
+  isFuturesSymbol,
+  isTxAlias,
+  isTxSymbol,
+  isUnknownSymbol,
+  normalizeSymbolInput,
+} from "./quotes";
+import { resolveStockFutureInput } from "./stockFutures";
 import type { ExtensionState, ItemRecord, TabKind, TabRecord } from "./types";
 
 export interface ParsedStock {
@@ -88,10 +99,21 @@ export function parseStock(raw: unknown): ParsedStock | null {
   // 股票 name 欄位刻意不讀：名稱由代號查詢/報價帶出，不能透過匯入改名。
   const input = normalizeSymbolInput(symbolRaw);
 
-  // 期貨：只支援台指期近月，其餘保留並標示無法辨識。
+  // 期貨：台指期近月與股票期貨近月（WCDF&/CDF/CDF1!/中文簡稱），
+  // 其餘保留並標示無法辨識。名稱由清單簡稱決定，不讀輸入 name。
+  const future = resolveStockFutureInput(input);
   if (assetType === "future" || assetType === "futures") {
     if (isTxAlias(input) || input === "TXF.TAIFEX") {
       return { code: "TXF", symbol: TX_SYMBOL, name: "台指期近月", shares, costPrice };
+    }
+    if (future) {
+      return {
+        code: `W${future.code}&`,
+        symbol: `${future.code}.TAIFEX`,
+        name: future.name,
+        shares,
+        costPrice,
+      };
     }
     return {
       code: symbolRaw,
@@ -105,7 +127,16 @@ export function parseStock(raw: unknown): ParsedStock | null {
   if (isTxAlias(input)) {
     return { code: "TXF", symbol: TX_SYMBOL, name: "台指期近月", shares, costPrice };
   }
-  // 負口數只對台指期有意義（空單）；股票負股數視為未提供。
+  if (future) {
+    return {
+      code: `W${future.code}&`,
+      symbol: `${future.code}.TAIFEX`,
+      name: future.name,
+      shares,
+      costPrice,
+    };
+  }
+  // 負口數只對期貨有意義（空單）；股票負股數視為未提供。
   if (shares != null && shares < 0) shares = null;
   if (input.startsWith("^")) {
     return { code: input, symbol: input, name: INDEX_NAMES[input] ?? input, shares, costPrice };
@@ -297,18 +328,22 @@ export function buildExport(state: ExtensionState): unknown[] {
           };
         }
         const isTx = isTxSymbol(item.symbol);
+        const isFuture = isFuturesSymbol(item.symbol);
+        const futureId = isTx
+          ? "WTX&"
+          : `W${item.symbol.slice(0, -".TAIFEX".length)}&`;
         const region =
-          item.symbol.endsWith(".TW") || item.symbol.endsWith(".TWO") || isTx || item.symbol in INDEX_NAMES && ["^TWII", "^TWOII", "^TFNI"].includes(item.symbol)
+          item.symbol.endsWith(".TW") || item.symbol.endsWith(".TWO") || isFuture || item.symbol in INDEX_NAMES && ["^TWII", "^TWOII", "^TFNI"].includes(item.symbol)
             ? "TW"
             : "US";
         return {
-          assetType: isTx ? "future" : "stock",
-          id: isTx ? "WTX&" : item.symbol,
+          assetType: isFuture ? "future" : "stock",
+          id: isFuture ? futureId : item.symbol,
           region,
-          symbol: isTx ? "WTX&" : item.symbol,
+          symbol: isFuture ? futureId : item.symbol,
           code: item.code,
           ...(tab.kind === "holdings"
-            ? isTx
+            ? isFuture
               ? {
                   shares: item.shares,
                   cost: item.costPrice,

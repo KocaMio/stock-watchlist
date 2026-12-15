@@ -7,10 +7,23 @@
 
 - 分頁/清單（庫存清單、台股指數、美股指數、自建分頁）、排序、長按拖曳
 - 即時報價：台股/台股指數以證交所 MIS 為主（盤中 5 秒），Yahoo 歷史與備援；
-  美股 Yahoo；台指期近月鉅亨即時報價（日盤/夜盤）
+  美股 Yahoo；台指期近月鉅亨即時報價（日盤/夜盤）；股票期貨近月
+  （如台積電期貨 WCDF&）期交所 MIS 即時報價（日盤/夜盤），MIS 失敗時
+  退期交所每日行情 CSV 最新日盤收盤（標示該日 13:45，不假造即時）
 - 詳細頁：當日分時、K 線、近 20 日行情
 - 3D 海空全景（每個股票分頁可切換）
 - 庫存清單可加入台指期部位（WTX&/TX/台指期）：編輯多/空方向、口數與進場點數，損益以 200 元/點計算並納入總損益；JSON 匯入匯出支援 shares=口數（正多負空）/cost=進場點數與 contracts/entryPrice 明確欄位
+- 股票期貨（315 檔，含小型與 ETF 期貨）：新增時輸入 `WCDF&`/`WCDF`/`CDF`/`CDF1!`/
+  「台積電期貨」/「台積電期」或名稱搜尋選「期交所・期貨」候選（搜「台積電」
+  現股第一、期貨第二）；一律近月自動換月。可加到庫存清單，口數正多負空，
+  損益乘數一般型 2,000 元/點、小型 100 元/點；JSON 以
+  `{"assetType":"future","id":"WCDF&","symbol":"WCDF&"}` 匯入匯出
+  （shares=口數、cost=進場價，contracts/entryPrice 別名同台指期）。
+  標的清單來自期交所保證金一覽表
+  （https://www.bq888.taifex.com.tw/cht/5/stockMargining，每日快取＋
+  內嵌 fallback，離線搜尋仍可用）；即時報價期交所 MIS
+  （mis.taifex.com.tw）、歷史/備援期交所每日行情 CSV，天氣版/清單/3D
+  以漲跌%共用顯示
 - 新增股票支援名稱模糊搜尋：輸入中文名稱片段（如「台積」）、英文簡稱或代號片段即時列出上市/上櫃/ETF 候選點選加入（目錄來自證交所/櫃買中心官方公開資料，本機快取每日更新；離線時退回代號輸入）
 - JSON 匯入/匯出（見下方格式）
 - 彈跳視窗 popup（點工具列圖示開啟，約 780×580）：與 side panel 相同的
@@ -72,18 +85,19 @@ bun run typecheck  # extension 本體型別檢查（共用 UI 由原專案把關
   - `@hatch/space-sdk/client|fields` → `src/shims/`（SafeArea、macro 等）
 - 本機資料層與後端完全切開：`src/store.ts`（IndexedDB）、
   `src/quotes.ts`（MIS/Yahoo/鉅亨/期交所抓取、快取、退避、分時累積）、
-  `src/industry.ts`（產業分類對照）、`src/importExport.ts`
+  `src/industry.ts`（產業分類對照）、`src/stockFutures.ts`（股票期貨標的清單/乘數）、`src/importExport.ts`
 - 未來加新聞/三大法人：顯示元件可共用，抓取/儲存仍在本機層新寫，
   不動後端版。
 
 ## 權限（最小化）
 
 - `sidePanel`：側邊欄
-- `declarativeNetRequestWithHostAccess`：只用來替 MIS/鉅亨請求補 Referer
-  header（`public/rules.json`，僅兩個網域的報價路徑）
+- `declarativeNetRequestWithHostAccess`：只用來替 MIS/鉅亨/期交所 MIS
+  請求補 Referer header（`public/rules.json`，僅三個網域的報價路徑）
 - `host_permissions` 僅報價來源：`mis.twse.com.tw`、
   `query1.finance.yahoo.com`、`ws.api.cnyes.com`、`www.taifex.com.tw`、
-  `www.tpex.org.tw`、`openapi.twse.com.tw`
+  `mis.taifex.com.tw`（股票期貨即時）、`www.bq888.taifex.com.tw`
+  （股票期貨標的清單）、`www.tpex.org.tw`、`openapi.twse.com.tw`
 
 ## 匯入/匯出格式
 
@@ -108,7 +122,8 @@ bun run typecheck  # extension 本體型別檢查（共用 UI 由原專案把關
 ```
 
 - 解析：`.TW`/`.TWO`（`symbol` 優先於 `id`）、`^TWII` 等指數、
-  `WTX&`/`TX`/`TXF` → 台指期近月、美股 ticker
+  `WTX&`/`TX`/`TXF` → 台指期近月、`WCDF&`/`CDF` 等股票期貨
+  （`assetType: "future"`，期貨優先於同名美股 ticker）、美股 ticker
 - 無法辨識的商品（例如 `WGT00`）會保留並顯示代號本身，不會被丟掉，
   匯出時原樣還原
 - 股票名稱不進 JSON：匯出不寫每檔的 `name`，匯入也忽略輸入中的股票
@@ -147,6 +162,6 @@ bun run typecheck  # extension 本體型別檢查（共用 UI 由原專案把關
 ## 已知限制
 
 - 資料只在本機瀏覽器：換電腦/清瀏覽器資料會遺失，請用匯出 JSON 備份
-- MIS 在部分網路環境可能被擋或限流，此時自動退 Yahoo（台股延遲約 20 分鐘）
+- MIS 在部分網路環境可能被擋或限流，此時台股自動退 Yahoo（延遲約 20 分鐘）、股票期貨退期交所每日行情最新日盤收盤
 - 圖片加入持股按鈕仍在共用 UI 中，extension 版點了會提示不支援
 - dist 約 8.7MB（3D 模型內嵌 base64 與 .glb 備援各一份）

@@ -4,7 +4,7 @@ import { fileToBase64 } from "@hatch/space-sdk/client";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
 import { api } from "./api";
-import { fmtInt, fmtPrice, type NewsFilterKey, type StockRow, type TabInfo } from "./format";
+import { fmtInt, fmtPrice, fmtQuotePrice, isTxFutures, stockPointValue, type NewsFilterKey, type StockRow, type TabInfo } from "./format";
 import type { SortDir, SortKey, SortOption, SortPref } from "./sort";
 import { Switch } from "./Switch";
 
@@ -165,7 +165,7 @@ export function EditHoldingModal({ stock, onClose }: { stock: StockRow; onClose:
     <ModalShell title={`${stock.name} ${stock.code}`} onClose={onClose}>
       <p className="mb-4 text-sm text-[var(--dim)]">
         {isFuture
-          ? `目前點數 ${stock.quote ? fmtInt(stock.quote.price) : "—"} 點。口數與進場點數都填了才會顯示損益（200 元/點，不計手續費與交易稅）。`
+          ? `目前點數 ${stock.quote ? fmtQuotePrice(stock.quote.price, stock.instrumentType, stock.symbol) : "—"} 點。口數與進場點數都填了才會顯示損益（${fmtInt(stockPointValue(stock))} 元/點，不計手續費與交易稅）。`
           : `目前價 ${stock.quote ? fmtPrice(stock.quote.price) : "—"}。股數與成本價都填了才會顯示損益（不計手續費與交易稅）。`}
       </p>
       <form
@@ -225,7 +225,7 @@ export function EditHoldingModal({ stock, onClose }: { stock: StockRow; onClose:
             {...FIELDS.setHolding.costPrice}
             className={inputCls}
             inputMode="decimal"
-            placeholder={isFuture ? "例如 23000" : "例如 850.50"}
+            placeholder={isFuture ? (isTxFutures(stock.symbol) ? "例如 23000" : "例如 1050.50") : "例如 850.50"}
             value={costText}
             onChange={(e) => setCostText(e.target.value)}
           />

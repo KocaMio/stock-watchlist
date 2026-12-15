@@ -1,5 +1,5 @@
 import { loadState, saveState } from "./store";
-import { isTxSymbol } from "./quotes";
+import { isFuturesSymbol } from "./quotes";
 
 const INDUSTRY_NAMES: Record<string, string> = {
   "01": "水泥工業", "02": "食品工業", "03": "塑膠工業", "04": "紡織纖維",
@@ -68,7 +68,7 @@ export function industryFor(
   instrumentType: string,
   cache: { listed: Record<string, string>; otc: Record<string, string> } | null,
 ): { code: string | null; name: string | null } {
-  if (isTxSymbol(item.symbol) || instrumentType === "FUTURE") return { code: null, name: null };
+  if (isFuturesSymbol(item.symbol) || instrumentType === "FUTURE") return { code: null, name: null };
   const isTw = item.symbol.endsWith(".TW") || item.symbol.endsWith(".TWO");
   if (!isTw || instrumentType === "INDEX" || instrumentType === "ETF") return { code: "ETF", name: "ETF／其他" };
   const code = item.symbol.endsWith(".TWO")

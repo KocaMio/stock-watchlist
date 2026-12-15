@@ -1,9 +1,16 @@
 import type { ApiResponse } from "./api";
 import type { api } from "./api";
 
-export type StockRow = ApiResponse<typeof api, "listTabItems">["items"][number];
+// pointValue 由 server 回傳（期貨乘數）；extension 本機資料層與舊
+// server 可能缺此欄，故型別上標 optional，讀取時用 stockPointValue
+// 補預設（台指期 200、非期貨 1）。
+export type StockRow = ApiResponse<typeof api, "listTabItems">["items"][number] & {
+  pointValue?: number;
+};
 export type TabInfo = ApiResponse<typeof api, "listTabs">["tabs"][number];
-export type StockDetail = NonNullable<ApiResponse<typeof api, "getStockDetail">["stock"]>;
+export type StockDetail = NonNullable<ApiResponse<typeof api, "getStockDetail">["stock"]> & {
+  pointValue?: number;
+};
 /** 日 K 線一根（詳情頁 K 線／近 20 日分頁切換時才撈）。 */
 export type Bar = ApiResponse<typeof api, "getStockBars">["bars"][number];
 /** 三大法人一日買賣超（股）。 */
@@ -48,25 +55,52 @@ export function fmtPct(n: number | null | undefined): string {
   return `${sign}${n.toFixed(2)}%`;
 }
 
-/** 價格單位標示：指數與台指期為「點」，其餘標幣別（TWD / USD）。 */
+/** 價格單位標示：指數與期貨為「點」，其餘標幣別（TWD / USD）。 */
 export function unitLabel(currency: string, instrumentType: string): string {
   return instrumentType === "INDEX" || instrumentType === "FUTURE" ? "點" : currency;
 }
 
-/** 報價價格格式：台指期是整數點位（37,482），其餘兩位小數。 */
+/** 是否台指期（symbol TXF.TAIFEX 或 item code TXF）：整數點位；
+ * 股票期貨（CDF.TAIFEX / WCDF&）比照股票小數顯示。 */
+export function isTxFutures(symbolOrCode: string | null | undefined): boolean {
+  return symbolOrCode === "TXF.TAIFEX" || symbolOrCode === "TXF";
+}
+
+/** 期貨合約月份標示：台指期「TX 202612」、股票期貨「CDF 202612」。 */
+export function contractMonthLabel(
+  symbol: string,
+  contractMonth: string | null | undefined,
+): string | null {
+  if (!contractMonth || !symbol.endsWith(".TAIFEX")) return null;
+  const commodity = isTxFutures(symbol) ? "TX" : symbol.replace(/\.TAIFEX$/, "");
+  return `${commodity} ${contractMonth}`;
+}
+
+/**
+ * 報價價格格式：台指期是整數點位（37,482），股票期貨與股票兩位
+ * 小數。symbolOrCode 未給時維持舊行為（期貨整數），相容舊呼叫端。
+ */
 export function fmtQuotePrice(
   n: number | null | undefined,
   instrumentType: string,
+  symbolOrCode?: string | null,
 ): string {
-  return instrumentType === "FUTURE" ? fmtInt(n) : fmtPrice(n);
+  const integer =
+    instrumentType === "FUTURE" &&
+    (symbolOrCode == null || isTxFutures(symbolOrCode));
+  return integer ? fmtInt(n) : fmtPrice(n);
 }
 
-/** 報價漲跌格式：台指期整數點（+378），其餘兩位小數。 */
+/** 報價漲跌格式：台指期整數點（+378），股票期貨與股票兩位小數。 */
 export function fmtQuoteChange(
   n: number | null | undefined,
   instrumentType: string,
+  symbolOrCode?: string | null,
 ): string {
-  return instrumentType === "FUTURE" ? fmtSignedInt(n) : fmtSigned(n);
+  const integer =
+    instrumentType === "FUTURE" &&
+    (symbolOrCode == null || isTxFutures(symbolOrCode));
+  return integer ? fmtSignedInt(n) : fmtSigned(n);
 }
 
 /** 大數字（指數點位、52 週區間）：千分位、最多兩位小數。 */
@@ -92,14 +126,15 @@ const quoteTimeFmt = new Intl.DateTimeFormat("zh-TW", {
 });
 
 /** 報價來源標示：台股即時報價為證交所 MIS，備援/美股為 Yahoo，
- * 台指期為鉅亨網。 */
+ * 台指期為鉅亨網，股票期貨為期交所。 */
 export function quoteSourceLabel(
-  source: "mis" | "yahoo" | "tpex" | "cnyes" | null | undefined,
+  source: "mis" | "yahoo" | "tpex" | "cnyes" | "taifex" | null | undefined,
 ): string | null {
   if (source === "mis") return "證交所 MIS";
   if (source === "yahoo") return "Yahoo";
   if (source === "tpex") return "櫃買中心";
   if (source === "cnyes") return "鉅亨網";
+  if (source === "taifex") return "期交所";
   return null;
 }
 
@@ -643,8 +678,20 @@ export interface Pnl {
   isFuture: boolean;
 }
 
-/** 台指期每點金額（大台 TX，200 元/點）。 */
+/** 台指期每點金額（大台 TX，200 元/點）；股票期貨乘數由 server
+ * 依規格回傳 pointValue（一般 2000、小型 100、ETF 10000、
+ * 小型 ETF 1000）。 */
 export const TX_POINT_VALUE = 200;
+
+/** 一列的每點金額：server pointValue 優先，缺欄時台指期/期貨
+ * 預設 200、非期貨 1（extension 本機資料相容）。 */
+export function stockPointValue(stock: {
+  pointValue?: number | null;
+  instrumentType?: string | null;
+}): number {
+  if (stock.pointValue != null && stock.pointValue > 0) return stock.pointValue;
+  return isFutureInstrument(stock.instrumentType) ? TX_POINT_VALUE : 1;
+}
 
 export function isFutureInstrument(instrumentType: string | null | undefined): boolean {
   return instrumentType === "FUTURE";
@@ -653,21 +700,23 @@ export function isFutureInstrument(instrumentType: string | null | undefined): b
 /**
  * 有股數/口數 + 成本價/進場點數才算得出損益；任一缺值回 null。
  * 期貨：shares 為口數（正=多單、負=空單），costPrice 為進場點數，
- * 損益 =（現價點數 − 進場點數）× 200 元/點 × 口數，多空符號自動正確；
- * 市值/成本/損益% 因保證金未知不假造，回 null。
+ * 損益 =（現價點數 − 進場點數）× 乘數（pointValue，預設台指期
+ * 200 元/點）× 口數，多空符號自動正確；市值/成本/損益% 因保證金
+ * 未知不假造，回 null。
  */
 export function computePnl(
   shares: number | null,
   costPrice: number | null,
   price: number | null | undefined,
   instrumentType?: string | null,
+  pointValue: number = TX_POINT_VALUE,
 ): Pnl | null {
   if (shares == null || costPrice == null || price == null) return null;
   if (isFutureInstrument(instrumentType)) {
     return {
       marketValue: null,
       cost: null,
-      pnl: (price - costPrice) * TX_POINT_VALUE * shares,
+      pnl: (price - costPrice) * (pointValue > 0 ? pointValue : TX_POINT_VALUE) * shares,
       pnlPct: null,
       isFuture: true,
     };

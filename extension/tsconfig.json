@@ -47,6 +47,8 @@
     "src/importExport.ts",
     "src/industry.ts",
     "src/directory.ts",
+    "src/stockFutures.ts",
+    "src/stockFuturesData.ts",
     "src/types.ts",
     "src/weatherLogic.ts",
     "src/popupMode.ts",
