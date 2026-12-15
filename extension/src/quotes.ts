@@ -1250,9 +1250,9 @@ export function addStockFailureMessage(raw: string, tabKind: string): string {
     return "台指期報價暫時無法取得，未加入，請稍後再試。";
   }
   if (tabKind === "holdings") {
-    return `查無台股代號 ${input}，未加入。庫存清單接受台股代號（如 2330、0050）與台指期（WTX&）。`;
+    return `查無台股代號 ${input}，未加入。庫存清單接受台股代號（如 2330、0050）、名稱搜尋（如輸入「台積」選候選）與台指期（WTX&）。`;
   }
-  return `查無代號 ${input}，未加入。目前支援台股代號（如 2330）、美股 ticker（如 NVDA）、指數代號（如 ^TWII、^GSPC）與台指期近月（WTX&、TX、台指期）。`;
+  return `查無代號 ${input}，未加入。目前支援台股代號與名稱搜尋（如 2330、輸入「台積」選候選）、美股 ticker（如 NVDA）、指數代號（如 ^TWII、^GSPC）與台指期近月（WTX&、TX、台指期）。`;
 }
 
 // ---------------------------------------------------------------------------

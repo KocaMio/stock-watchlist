@@ -44,6 +44,12 @@ describe("searchDirectory", () => {
     expect(r.map((e) => e.code)).toEqual(["0050", "00679B"]);
     expect(searchDirectory(entries, "環球")[0]?.market).toBe("上櫃");
   });
+  test("尾字容錯：多一字/打錯一字仍命中", () => {
+    expect(searchDirectory(entries, "台積電期")[0]?.code).toBe("2330");
+    expect(searchDirectory(entries, "鴻海期")[0]?.code).toBe("2317");
+    expect(searchDirectory(entries, "台積店")[0]?.code).toBe("2330");
+    expect(searchDirectory(entries, "聯發科期")[0]?.code).toBe("2454");
+  });
   test("查無回空", () => {
     expect(searchDirectory(entries, "不存在的公司")).toEqual([]);
     expect(searchDirectory(entries, "  ")).toEqual([]);

@@ -85,6 +85,24 @@ function isSubsequence(query: string, target: string): boolean {
   return i >= query.length;
 }
 
+
+/** 編輯距離（上限 early-exit）：容忍多一字/少一字/打錯一字，如「台積電期」→台積電。 */
+function editDistanceWithin(a: string, b: string, max: number): boolean {
+  if (Math.abs(a.length - b.length) > max) return false;
+  let prev = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    const cur = [i];
+    let rowMin = i;
+    for (let j = 1; j <= b.length; j++) {
+      cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+      rowMin = Math.min(rowMin, cur[j]);
+    }
+    if (rowMin > max) return false;
+    prev = cur;
+  }
+  return prev[b.length] <= max;
+}
+
 /**
  * 模糊比對排序：代號完全符合 > 代號開頭 > 名稱完全符合 > 名稱開頭 >
  * 別名（全名/英文簡稱）完全符合 > 別名開頭 > 名稱包含 > 別名包含 >
@@ -114,12 +132,19 @@ export function searchDirectory(
     else if (aliases.some((a) => a.includes(query))) score = 7;
     else if (query.length >= 2 && isSubsequence(query, name)) score = 8;
     else if (query.length >= 2 && aliases.some((a) => isSubsequence(query, a))) score = 9;
+    // 尾字容錯：輸入比名稱多字（台積電期/鴻海期）或打錯一字仍命中。
+    else if (name.length >= 2 && query.startsWith(name)) score = 10;
+    else if (query.length >= 3 && editDistanceWithin(query, name, 1)) score = 11;
+    else if (aliases.some((a) => a.length >= 2 && query.startsWith(a))) score = 12;
+    else if (query.length >= 3 && aliases.some((a) => editDistanceWithin(query, a, 1))) score = 13;
     if (score != null) scored.push({ entry, score });
   }
   scored.sort(
     (a, b) =>
       a.score - b.score ||
-      a.entry.name.length - b.entry.name.length ||
+      (a.score >= 10
+        ? b.entry.name.length - a.entry.name.length
+        : a.entry.name.length - b.entry.name.length) ||
       a.entry.code.localeCompare(b.entry.code),
   );
   return scored.slice(0, limit).map((s) => s.entry);

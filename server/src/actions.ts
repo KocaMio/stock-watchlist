@@ -1977,12 +1977,12 @@ function addStockFailureMessage(raw: string, tabKind: string): string {
   }
   if (tabKind === "holdings") {
     return isSupportedSymbolFormat(input) && /^[0-9]/.test(input)
-      ? `查無台股代號 ${input}，未加入。庫存清單接受台股代號（如 2330、0050）與台指期（WTX&）。`
-      : `「${input}」無法加入：庫存清單接受台股代號（如 2330、0050）與台指期（WTX&）；美股、指數請加到自選類分頁。`;
+      ? `查無台股代號 ${input}，未加入。庫存清單接受台股代號（如 2330、0050）、名稱搜尋（如輸入「台積」選候選）與台指期（WTX&）。`
+      : `「${input}」無法加入：庫存清單接受台股代號（如 2330、0050）、名稱搜尋（如輸入「台積」選候選）與台指期（WTX&）；美股、指數請加到自選類分頁。`;
   }
   return isSupportedSymbolFormat(input)
-    ? `查無代號 ${input}，未加入。目前支援台股代號（如 2330）、美股 ticker（如 NVDA）、指數代號（如 ^TWII、^GSPC）與台指期近月（WTX&、TX、台指期）。`
-    : `不支援的代號格式「${input}」，未加入。目前支援台股代號（如 2330）、美股 ticker（如 NVDA）、指數代號（如 ^TWII、^GSPC）與台指期近月（WTX&、TX、台指期）。`;
+    ? `查無代號 ${input}，未加入。目前支援台股代號與名稱搜尋（如 2330、輸入「台積」選候選）、美股 ticker（如 NVDA）、指數代號（如 ^TWII、^GSPC）與台指期近月（WTX&、TX、台指期）。`
+    : `不支援的代號格式「${input}」，未加入。目前支援台股代號與名稱搜尋（如 2330、輸入「台積」選候選）、美股 ticker（如 NVDA）、指數代號（如 ^TWII、^GSPC）與台指期近月（WTX&、TX、台指期）。`;
 }
 async function resolveInput(raw: string, signal: AbortSignal): Promise<ResolvedSymbol | null> {
   const input = normalizeSymbolInput(raw);
@@ -3841,6 +3841,24 @@ function isSubsequence(query: string, target: string): boolean {
   return i >= query.length;
 }
 
+
+/** 編輯距離（上限 early-exit）：容忍多一字/少一字/打錯一字，如「台積電期」→台積電。 */
+function editDistanceWithin(a: string, b: string, max: number): boolean {
+  if (Math.abs(a.length - b.length) > max) return false;
+  let prev = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    const cur = [i];
+    let rowMin = i;
+    for (let j = 1; j <= b.length; j++) {
+      cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+      rowMin = Math.min(rowMin, cur[j]);
+    }
+    if (rowMin > max) return false;
+    prev = cur;
+  }
+  return prev[b.length] <= max;
+}
+
 /** 模糊比對排序：代號 > 名稱開頭 > 別名（全名/英文簡稱）> 包含 > 子序列。 */
 function searchDirectory(entries: DirectoryEntry[], rawQuery: string, limit = 8): DirectoryEntry[] {
   const query = normalizeSearchText(rawQuery.trim());
@@ -3861,12 +3879,19 @@ function searchDirectory(entries: DirectoryEntry[], rawQuery: string, limit = 8)
     else if (aliases.some((a) => a.includes(query))) score = 7;
     else if (query.length >= 2 && isSubsequence(query, name)) score = 8;
     else if (query.length >= 2 && aliases.some((a) => isSubsequence(query, a))) score = 9;
+    // 尾字容錯：輸入比名稱多字（台積電期/鴻海期）或打錯一字仍命中。
+    else if (name.length >= 2 && query.startsWith(name)) score = 10;
+    else if (query.length >= 3 && editDistanceWithin(query, name, 1)) score = 11;
+    else if (aliases.some((a) => a.length >= 2 && query.startsWith(a))) score = 12;
+    else if (query.length >= 3 && aliases.some((a) => editDistanceWithin(query, a, 1))) score = 13;
     if (score != null) scored.push({ entry, score });
   }
   scored.sort(
     (a, b) =>
       a.score - b.score ||
-      a.entry.name.length - b.entry.name.length ||
+      (a.score >= 10
+        ? b.entry.name.length - a.entry.name.length
+        : a.entry.name.length - b.entry.name.length) ||
       a.entry.code.localeCompare(b.entry.code),
   );
   return scored.slice(0, limit).map((s) => s.entry);
