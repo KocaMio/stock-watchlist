@@ -633,21 +633,47 @@ export function seaAirColorAt(pct: number, palette?: DayPalette): string {
 }
 
 export interface Pnl {
-  marketValue: number;
-  cost: number;
+  /** 股票市值；期貨保證金未知，不假造市值，回 null。 */
+  marketValue: number | null;
+  /** 股票總成本；期貨回 null。 */
+  cost: number | null;
   pnl: number;
-  pnlPct: number;
+  /** 股票損益%；期貨因保證金未知回 null（只顯示金額）。 */
+  pnlPct: number | null;
+  isFuture: boolean;
 }
 
-/** 有股數 + 成本價才算得出損益；任一缺值回傳 null（該列不顯示損益）。 */
+/** 台指期每點金額（大台 TX，200 元/點）。 */
+export const TX_POINT_VALUE = 200;
+
+export function isFutureInstrument(instrumentType: string | null | undefined): boolean {
+  return instrumentType === "FUTURE";
+}
+
+/**
+ * 有股數/口數 + 成本價/進場點數才算得出損益；任一缺值回 null。
+ * 期貨：shares 為口數（正=多單、負=空單），costPrice 為進場點數，
+ * 損益 =（現價點數 − 進場點數）× 200 元/點 × 口數，多空符號自動正確；
+ * 市值/成本/損益% 因保證金未知不假造，回 null。
+ */
 export function computePnl(
   shares: number | null,
   costPrice: number | null,
   price: number | null | undefined,
+  instrumentType?: string | null,
 ): Pnl | null {
   if (shares == null || costPrice == null || price == null) return null;
+  if (isFutureInstrument(instrumentType)) {
+    return {
+      marketValue: null,
+      cost: null,
+      pnl: (price - costPrice) * TX_POINT_VALUE * shares,
+      pnlPct: null,
+      isFuture: true,
+    };
+  }
   const cost = shares * costPrice;
   const marketValue = shares * price;
   const pnl = marketValue - cost;
-  return { marketValue, cost, pnl, pnlPct: cost !== 0 ? (pnl / cost) * 100 : 0 };
+  return { marketValue, cost, pnl, pnlPct: cost !== 0 ? (pnl / cost) * 100 : 0, isFuture: false };
 }

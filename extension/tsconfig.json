@@ -1,0 +1,60 @@
+{
+  "compilerOptions": {
+    "baseUrl": ".",
+    "forceConsistentCasingInFileNames": true,
+    "jsx": "react-jsx",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "paths": {
+      "@hatch/space-sdk/client": [
+        "./src/shims/space-sdk-client.tsx"
+      ],
+      "@hatch/space-sdk/fields": [
+        "./src/shims/space-sdk-fields.ts"
+      ],
+      "@tanstack/react-query": [
+        "./node_modules/@tanstack/react-query"
+      ],
+      "react": [
+        "./node_modules/@types/react"
+      ],
+      "react-dom/client": [
+        "./node_modules/@types/react-dom/client"
+      ],
+      "react/jsx-runtime": [
+        "./node_modules/@types/react/jsx-runtime"
+      ],
+      "three": [
+        "./node_modules/@types/three"
+      ],
+      "three/addons/*": [
+        "./node_modules/@types/three/examples/jsm/*"
+      ]
+    },
+    "skipLibCheck": true,
+    "strict": true,
+    "target": "ES2022",
+    "types": [
+      "bun",
+      "chrome"
+    ],
+    "noImplicitAny": false
+  },
+  "include": [
+    "src/api.ts",
+    "src/quotes.ts",
+    "src/store.ts",
+    "src/importExport.ts",
+    "src/industry.ts",
+    "src/directory.ts",
+    "src/types.ts",
+    "src/weatherLogic.ts",
+    "src/popupMode.ts",
+    "src/background.ts",
+    "src/globals.d.ts",
+    "test"
+  ],
+  "exclude": [
+    "test/pnl.test.ts"
+  ]
+}

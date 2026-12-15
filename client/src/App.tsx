@@ -441,18 +441,26 @@ function Overview({
     if (!isHoldings) return null;
     let cost = 0;
     let marketValue = 0;
+    let pnlTotal = 0;
     let count = 0;
     for (const s of stocks) {
-      const pnl = computePnl(s.shares, s.costPrice, s.quote?.price);
+      const pnl = computePnl(s.shares, s.costPrice, s.quote?.price, s.instrumentType);
       if (pnl) {
-        cost += pnl.cost;
-        marketValue += pnl.marketValue;
+        // 期貨損益納入總損益；市值/總成本只計股票（期貨保證金未知）。
+        pnlTotal += pnl.pnl;
+        if (pnl.cost != null) cost += pnl.cost;
+        if (pnl.marketValue != null) marketValue += pnl.marketValue;
         count++;
       }
     }
     if (count === 0) return null;
-    const pnl = marketValue - cost;
-    return { cost, marketValue, pnl, pnlPct: cost !== 0 ? (pnl / cost) * 100 : 0, count };
+    return {
+      cost,
+      marketValue,
+      pnl: pnlTotal,
+      pnlPct: cost !== 0 ? (pnlTotal / cost) * 100 : null,
+      count,
+    };
   }, [stocks, isHoldings]);
 
   // ---- 長按拖曳排序 ----
@@ -801,7 +809,9 @@ function Overview({
                 <div className="text-xs text-[var(--dim)]">總損益</div>
                 <div className={`font-mono text-2xl font-bold ${trendClass(totals.pnl)}`}>
                   {fmtSignedInt(totals.pnl)}
-                  <span className="ml-2 text-base font-medium">({fmtPct(totals.pnlPct)})</span>
+                  {totals.pnlPct != null && (
+                    <span className="ml-2 text-base font-medium">({fmtPct(totals.pnlPct)})</span>
+                  )}
                 </div>
               </div>
               <div>
@@ -1074,18 +1084,61 @@ function TabBar({
   );
 }
 
+type StockSearchResult = { code: string; name: string; market: string; kind: string };
+
 function AddStockBar({ tab }: { tab: TabInfo }) {
   const queryClient = useQueryClient();
   const [code, setCode] = useState("");
   const [notice, setNotice] = useState("");
   const [noticeIsError, setNoticeIsError] = useState(false);
   const [imageOpen, setImageOpen] = useState(false);
+  // 名稱模糊搜尋候選：輸入中文名稱片段/英文簡稱/代號片段即時列出，
+  // 點選或鍵盤上下+Enter 加入；查無候選時退回原本的代號輸入。
+  const [suggestions, setSuggestions] = useState<StockSearchResult[]>([]);
+  const [suggestOpen, setSuggestOpen] = useState(false);
+  const [highlight, setHighlight] = useState(-1);
   const isHoldings = tab.kind === "holdings";
+
+  useEffect(() => {
+    const query = code.trim();
+    // 純代號/ticker 完整輸入不打擾；中文 1 字、英文/數字 2 字起搜尋。
+    const searchable = /[\u4e00-\u9fff]/.test(query) ? query.length >= 1 : query.length >= 2;
+    if (!searchable) {
+      setSuggestions([]);
+      setSuggestOpen(false);
+      setHighlight(-1);
+      return;
+    }
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      api
+        .searchStocks({ query })
+        .then((result) => {
+          if (cancelled) return;
+          setSuggestions(result.results);
+          setSuggestOpen(result.results.length > 0);
+          setHighlight(-1);
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setSuggestions([]);
+            setSuggestOpen(false);
+          }
+        });
+    }, 250);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [code]);
 
   const add = useMutation({
     mutationFn: async (value: string) => await api.addStock({ tabId: tab.id, code: value }),
     onSuccess: (result) => {
       setCode("");
+      setSuggestions([]);
+      setSuggestOpen(false);
+      setHighlight(-1);
       setNoticeIsError(false);
       setNotice(
         result.alreadyExists
@@ -1106,27 +1159,81 @@ function AddStockBar({ tab }: { tab: TabInfo }) {
       <form
         onSubmit={(e) => {
           e.preventDefault();
+          // 有高亮候選時 Enter 加入該候選，否則照原代號/ticker 流程。
+          if (suggestOpen && highlight >= 0 && suggestions[highlight]) {
+            add.mutate(suggestions[highlight].code);
+            return;
+          }
           const value = code.trim();
           if (!value) {
             setNoticeIsError(true);
-            setNotice(isHoldings ? "請先輸入台股代號" : "請先輸入台股代號、美股 ticker 或指數代號");
+            setNotice(isHoldings ? "請先輸入台股代號或名稱" : "請先輸入台股代號/名稱、美股 ticker 或指數代號");
             return;
           }
           add.mutate(value);
         }}
-        className="flex gap-2"
+        className="relative flex gap-2"
       >
         <input
           id="add-code"
           {...FIELDS.addStock.code}
-          aria-label="股票代號"
-          className="min-w-0 flex-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2 font-mono text-base outline-none focus:border-[var(--accent)]"
-          placeholder={isHoldings ? "輸入台股代號，例如 2330" : "例如 2330 / NVDA / ^TWII / WTX&"}
+          aria-label="股票代號或名稱"
+          role="combobox"
+          aria-expanded={suggestOpen}
+          aria-controls="add-stock-suggestions"
+          className="min-w-0 flex-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-base outline-none focus:border-[var(--accent)]"
+          placeholder={isHoldings ? "輸入代號或名稱，例如 2330 / 台積" : "例如 2330 / 台積 / NVDA / ^TWII / WTX&"}
           autoComplete="off"
           autoCapitalize="characters"
           value={code}
           onChange={(e) => setCode(e.target.value)}
+          onFocus={() => {
+            if (suggestions.length > 0) setSuggestOpen(true);
+          }}
+          onBlur={() => setSuggestOpen(false)}
+          onKeyDown={(e) => {
+            if (e.key === "ArrowDown" && suggestions.length > 0) {
+              e.preventDefault();
+              setSuggestOpen(true);
+              setHighlight((h) => Math.min(h + 1, suggestions.length - 1));
+            } else if (e.key === "ArrowUp" && suggestions.length > 0) {
+              e.preventDefault();
+              setHighlight((h) => Math.max(h - 1, -1));
+            } else if (e.key === "Escape") {
+              setSuggestOpen(false);
+              setHighlight(-1);
+            }
+          }}
         />
+        {suggestOpen && suggestions.length > 0 && (
+          <ul
+            id="add-stock-suggestions"
+            role="listbox"
+            aria-label="股票搜尋候選"
+            className="absolute left-0 right-0 top-full z-20 mt-1 overflow-hidden rounded-lg border border-[var(--border)] bg-[var(--surface)] shadow-lg"
+          >
+            {suggestions.map((item, index) => (
+              <li key={`${item.market}-${item.code}`} role="option" aria-selected={index === highlight}>
+                <button
+                  type="button"
+                  className={`flex w-full items-center gap-2 px-3 py-2 text-left text-sm ${
+                    index === highlight ? "bg-[var(--space-surface-alt)]" : ""
+                  }`}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onMouseEnter={() => setHighlight(index)}
+                  onClick={() => add.mutate(item.code)}
+                >
+                  <span className="font-medium">{item.name}</span>
+                  <span className="font-mono text-[var(--dim)]">{item.code}</span>
+                  <span className="ml-auto shrink-0 rounded-full border border-[var(--border)] px-2 py-0.5 text-xs text-[var(--dim)]">
+                    {item.market}
+                    {item.kind === "ETF" ? " ETF" : ""}
+                  </span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
         <button
           type="submit"
           disabled={add.isPending}
@@ -1202,7 +1309,9 @@ function StockCard({
   const [editing, setEditing] = useState(false);
   const [removing, setRemoving] = useState(false);
   const quote = stock.quote;
-  const pnl = showPnl ? computePnl(stock.shares, stock.costPrice, quote?.price) : null;
+  const pnl = showPnl
+    ? computePnl(stock.shares, stock.costPrice, quote?.price, stock.instrumentType)
+    : null;
 
   // 左滑露出右側操作按鈕（庫存：編輯＋移除；其他分頁：移除），取代原本
   // 卡片下方常駐的編輯列。touch-pan-y 讓垂直捲動交給瀏覽器，水平拖曳
@@ -1448,18 +1557,33 @@ function StockCard({
           </div>
           {pnl && (
             <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-0.5 font-mono text-xs text-[var(--dim)]">
-              <span>
-                持股 <span className="text-[var(--text)]">{fmtInt(stock.shares)}</span>
-              </span>
-              <span>
-                成本 <span className="text-[var(--text)]">{fmtPrice(stock.costPrice)}</span>
-              </span>
-              <span>
-                市值 <span className="text-[var(--text)]">{fmtInt(pnl.marketValue)}</span>
-              </span>
-              <span className={trendClass(pnl.pnl)}>
-                {fmtSignedInt(pnl.pnl)}（{fmtPct(pnl.pnlPct)}）
-              </span>
+              {pnl.isFuture ? (
+                <>
+                  <span>
+                    {(stock.shares ?? 0) < 0 ? "空單" : "多單"}{" "}
+                    <span className="text-[var(--text)]">{fmtInt(Math.abs(stock.shares ?? 0))} 口</span>
+                  </span>
+                  <span>
+                    進場 <span className="text-[var(--text)]">{fmtInt(stock.costPrice)} 點</span>
+                  </span>
+                  <span className={trendClass(pnl.pnl)}>損益 {fmtSignedInt(pnl.pnl)}</span>
+                </>
+              ) : (
+                <>
+                  <span>
+                    持股 <span className="text-[var(--text)]">{fmtInt(stock.shares)}</span>
+                  </span>
+                  <span>
+                    成本 <span className="text-[var(--text)]">{fmtPrice(stock.costPrice)}</span>
+                  </span>
+                  <span>
+                    市值 <span className="text-[var(--text)]">{fmtInt(pnl.marketValue)}</span>
+                  </span>
+                  <span className={trendClass(pnl.pnl)}>
+                    {fmtSignedInt(pnl.pnl)}（{fmtPct(pnl.pnlPct)}）
+                  </span>
+                </>
+              )}
             </div>
           )}
         </div>

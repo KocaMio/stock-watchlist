@@ -4,7 +4,7 @@ import { fileToBase64 } from "@hatch/space-sdk/client";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
 import { api } from "./api";
-import { fmtPrice, type NewsFilterKey, type StockRow, type TabInfo } from "./format";
+import { fmtInt, fmtPrice, type NewsFilterKey, type StockRow, type TabInfo } from "./format";
 import type { SortDir, SortKey, SortOption, SortPref } from "./sort";
 import { Switch } from "./Switch";
 
@@ -102,7 +102,14 @@ const inputCls =
 
 export function EditHoldingModal({ stock, onClose }: { stock: StockRow; onClose: () => void }) {
   const queryClient = useQueryClient();
-  const [sharesText, setSharesText] = useState(stock.shares != null ? String(stock.shares) : "");
+  const isFuture = stock.instrumentType === "FUTURE";
+  // 期貨：方向切換（多/空）+ 口數，儲存時口數帶正負號（多正空負）。
+  const [direction, setDirection] = useState<"long" | "short">(
+    (stock.shares ?? 0) < 0 ? "short" : "long",
+  );
+  const [sharesText, setSharesText] = useState(
+    stock.shares != null ? String(Math.abs(stock.shares)) : "",
+  );
   const [costText, setCostText] = useState(stock.costPrice != null ? String(stock.costPrice) : "");
   const [error, setError] = useState("");
 
@@ -122,28 +129,44 @@ export function EditHoldingModal({ stock, onClose }: { stock: StockRow; onClose:
       save.mutate({ shares: null, costPrice: null });
       return;
     }
-    const shares = sharesText.trim() === "" ? null : Number(sharesText);
+    const rawShares = sharesText.trim() === "" ? null : Number(sharesText);
     const costPrice = costText.trim() === "" ? null : Number(costText);
-    if (shares == null && costPrice == null) {
-      setError("請填股數和成本價，或按「清除持股資料」。");
+    if (rawShares == null && costPrice == null) {
+      setError(
+        isFuture
+          ? "請填口數和進場點數，或按「清除部位資料」。"
+          : "請填股數和成本價，或按「清除持股資料」。",
+      );
       return;
     }
-    if (shares == null || costPrice == null) {
-      setError("股數和成本價要一起填，損益才算得出來。");
+    if (rawShares == null || costPrice == null) {
+      setError(
+        isFuture ? "口數和進場點數要一起填，損益才算得出來。" : "股數和成本價要一起填，損益才算得出來。",
+      );
       return;
     }
-    if (!Number.isInteger(shares) || shares < 0 || !Number.isFinite(costPrice) || costPrice < 0) {
-      setError("請輸入有效的股數（整數）和成本價。");
+    if (
+      !Number.isInteger(rawShares) ||
+      rawShares < 0 ||
+      !Number.isFinite(costPrice) ||
+      costPrice < 0
+    ) {
+      setError(
+        isFuture ? "請輸入有效的口數（整數）和進場點數。" : "請輸入有效的股數（整數）和成本價。",
+      );
       return;
     }
     setError("");
+    const shares = isFuture && direction === "short" ? -rawShares : rawShares;
     save.mutate({ shares, costPrice });
   };
 
   return (
     <ModalShell title={`${stock.name} ${stock.code}`} onClose={onClose}>
       <p className="mb-4 text-sm text-[var(--dim)]">
-        目前價 {stock.quote ? fmtPrice(stock.quote.price) : "—"}。股數與成本價都填了才會顯示損益（不計手續費與交易稅）。
+        {isFuture
+          ? `目前點數 ${stock.quote ? fmtInt(stock.quote.price) : "—"} 點。口數與進場點數都填了才會顯示損益（200 元/點，不計手續費與交易稅）。`
+          : `目前價 ${stock.quote ? fmtPrice(stock.quote.price) : "—"}。股數與成本價都填了才會顯示損益（不計手續費與交易稅）。`}
       </p>
       <form
         onSubmit={(e) => {
@@ -152,30 +175,57 @@ export function EditHoldingModal({ stock, onClose }: { stock: StockRow; onClose:
         }}
         className="space-y-4"
       >
+        {isFuture && (
+          <div>
+            <span className="mb-1 block text-sm text-[var(--dim)]">方向</span>
+            <div className="flex gap-2" role="group" aria-label="期貨方向">
+              {(
+                [
+                  ["long", "多單"],
+                  ["short", "空單"],
+                ] as const
+              ).map(([value, label]) => (
+                <button
+                  key={value}
+                  type="button"
+                  aria-pressed={direction === value}
+                  onClick={() => setDirection(value)}
+                  className={`flex-1 rounded-lg px-4 py-2 font-medium ${
+                    direction === value
+                      ? "bg-[var(--accent)] text-[var(--on-accent)]"
+                      : "border border-[var(--border)] text-[var(--dim)]"
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
         <div>
           <label htmlFor="holding-shares" className="mb-1 block text-sm text-[var(--dim)]">
-            持有股數（股）
+            {isFuture ? "口數（口）" : "持有股數（股）"}
           </label>
           <input
             id="holding-shares"
             {...FIELDS.setHolding.shares}
             className={inputCls}
             inputMode="numeric"
-            placeholder="例如 1000"
+            placeholder={isFuture ? "例如 2" : "例如 1000"}
             value={sharesText}
             onChange={(e) => setSharesText(e.target.value)}
           />
         </div>
         <div>
           <label htmlFor="holding-cost" className="mb-1 block text-sm text-[var(--dim)]">
-            成本價（元）
+            {isFuture ? "進場點數（點）" : "成本價（元）"}
           </label>
           <input
             id="holding-cost"
             {...FIELDS.setHolding.costPrice}
             className={inputCls}
             inputMode="decimal"
-            placeholder="例如 850.50"
+            placeholder={isFuture ? "例如 23000" : "例如 850.50"}
             value={costText}
             onChange={(e) => setCostText(e.target.value)}
           />
@@ -199,7 +249,7 @@ export function EditHoldingModal({ stock, onClose }: { stock: StockRow; onClose:
             onClick={() => submit(true)}
             className="rounded-lg border border-[var(--border)] px-4 py-2 text-[var(--dim)] disabled:opacity-50"
           >
-            清除持股資料
+            {isFuture ? "清除部位資料" : "清除持股資料"}
           </button>
         </div>
       </form>

@@ -2848,7 +2848,7 @@ export function Terrain3D({
         // 用漲跌幅絕對值當「份量」：波動大的靠中央、略大隻，
         // 平盤也不會消失（基準 1）。
         weight: isHoldings
-          ? s.shares != null && s.quote?.price != null
+          ? s.shares != null && s.quote?.price != null && s.instrumentType !== "FUTURE"
             ? s.shares * s.quote.price
             : 0
           : 1 + Math.min(Math.abs(s.quote?.changePct ?? 0), 10) / 10,
@@ -3169,11 +3169,12 @@ export function Terrain3D({
       return null;
     let totalPrevValue = 0;
     for (const s of stocks) {
-      if (s.shares == null || !s.quote) continue;
+      if (s.shares == null || !s.quote || s.instrumentType === "FUTURE") continue;
       totalPrevValue += s.shares * (s.quote.prevClose ?? s.quote.price);
     }
     if (totalPrevValue <= 0) return null;
-    return ((selectedStock.shares * selectedQuote.change) / totalPrevValue) * 100;
+    const pointValue = selectedStock.instrumentType === "FUTURE" ? 200 : 1;
+    return ((selectedStock.shares * selectedQuote.change * pointValue) / totalPrevValue) * 100;
   })();
   // 持股損益金額只在「顯示損益」開啟時計算/顯示。
   const selectedPnl =
@@ -3182,6 +3183,7 @@ export function Terrain3D({
           selectedStock.shares,
           selectedStock.costPrice,
           selectedQuote?.price,
+          selectedStock.instrumentType,
         )
       : null;
   // 今日高低點（未開盤時高低是上一盤，不顯示）。只顯示數字，
@@ -5157,18 +5159,40 @@ export function Terrain3D({
 
           {isHoldings && selectedPnl && selectedStock && (
             <div className="mt-2.5 flex flex-wrap gap-x-3 gap-y-0.5 border-t border-[var(--border)] pt-2 font-mono text-xs text-[var(--dim)]">
-              <span>
-                持股 <span className="text-[var(--text)]">{fmtInt(selectedStock.shares)}</span>
-              </span>
-              <span>
-                成本 <span className="text-[var(--text)]">{fmtPrice(selectedStock.costPrice)}</span>
-              </span>
-              <span>
-                市值 <span className="text-[var(--text)]">{fmtInt(selectedPnl.marketValue)}</span>
-              </span>
-              <span className={trendClass(selectedPnl.pnl)}>
-                損益 {fmtSignedInt(selectedPnl.pnl)}（{fmtPct(selectedPnl.pnlPct)}）
-              </span>
+              {selectedPnl.isFuture ? (
+                <>
+                  <span>
+                    {(selectedStock.shares ?? 0) < 0 ? "空單" : "多單"}{" "}
+                    <span className="text-[var(--text)]">
+                      {fmtInt(Math.abs(selectedStock.shares ?? 0))} 口
+                    </span>
+                  </span>
+                  <span>
+                    進場{" "}
+                    <span className="text-[var(--text)]">{fmtInt(selectedStock.costPrice)} 點</span>
+                  </span>
+                  <span className={trendClass(selectedPnl.pnl)}>
+                    損益 {fmtSignedInt(selectedPnl.pnl)}
+                  </span>
+                </>
+              ) : (
+                <>
+                  <span>
+                    持股 <span className="text-[var(--text)]">{fmtInt(selectedStock.shares)}</span>
+                  </span>
+                  <span>
+                    成本{" "}
+                    <span className="text-[var(--text)]">{fmtPrice(selectedStock.costPrice)}</span>
+                  </span>
+                  <span>
+                    市值{" "}
+                    <span className="text-[var(--text)]">{fmtInt(selectedPnl.marketValue)}</span>
+                  </span>
+                  <span className={trendClass(selectedPnl.pnl)}>
+                    損益 {fmtSignedInt(selectedPnl.pnl)}（{fmtPct(selectedPnl.pnlPct)}）
+                  </span>
+                </>
+              )}
             </div>
           )}
         </div>

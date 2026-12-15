@@ -1,7 +1,7 @@
 // 檢視排序：只影響當下顯示順序，不改變保存的手動順序（tab_items.sort_order）。
 // 每個分頁各自記住排序方式與方向（localStorage），重開 app 保持。
 
-import type { StockRow } from "./format";
+import { TX_POINT_VALUE, isFutureInstrument, type StockRow } from "./format";
 
 export type SortKey =
   | "manual"
@@ -111,11 +111,19 @@ function sortValue(stock: StockRow, key: SortKey): number | null {
     case "todayPct":
       return quote?.changePct ?? null;
     case "todayImpact":
+      // 期貨今日影響 = 口數 × 點數變化 × 200 元/點（取絕對值排序）。
       return stock.shares != null && quote?.change != null
-        ? Math.abs(stock.shares * quote.change)
+        ? Math.abs(
+            stock.shares *
+              quote.change *
+              (isFutureInstrument(stock.instrumentType) ? TX_POINT_VALUE : 1),
+          )
         : null;
     case "marketValue":
-      return stock.shares != null && quote ? stock.shares * quote.price : null;
+      // 期貨保證金未知、無市值，排最後（null）。
+      return stock.shares != null && quote && !isFutureInstrument(stock.instrumentType)
+        ? stock.shares * quote.price
+        : null;
     case "trend30": {
       const spark = quote?.spark ?? [];
       const first = spark[0];
@@ -124,8 +132,13 @@ function sortValue(stock: StockRow, key: SortKey): number | null {
       return (last / first - 1) * 100;
     }
     case "pnlPct":
+      // 期貨以點數報酬率 × 多空方向排序（空單漲點為負報酬）。
       return stock.costPrice != null && stock.costPrice > 0 && quote
-        ? (quote.price / stock.costPrice - 1) * 100
+        ? (quote.price / stock.costPrice - 1) *
+            100 *
+            (isFutureInstrument(stock.instrumentType)
+              ? Math.sign(stock.shares ?? 0) || 1
+              : 1)
         : null;
     case "price":
       return quote?.price ?? null;

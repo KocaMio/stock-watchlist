@@ -1164,7 +1164,7 @@ async function fetchQuoteWithMis(
 // 台指期近月（TX）：日盤 08:45–13:45、夜盤 15:00–次日 05:00（台北），
 // 夜盤歸屬下一個交易日（週五夜盤歸週一）。加入代號認得 WTX&（期貨商
 // 連續合約代號）、TX、TXF、TXF1!、台指期等（見 resolveInput），一律
-// 對應近月連續、自動換月；只能加自選類分頁，不進庫存損益。
+// 對應近月連續、自動換月；可加自選類分頁或庫存清單（部位損益 200 元/點）。
 //
 // 資料來源（2026-12-14 實測）：
 // - 即時報價：鉅亨網公開報價 API（ws.api.cnyes.com，TWF:TXF:FUTURES
@@ -1966,21 +1966,19 @@ function isSupportedSymbolFormat(input: string): boolean {
 }
 
 /** 加入失敗的明確提示：分清不支援的格式與查無代號，並說明支援
- * 範圍、庫存清單只接受台股（台指期只能加自選類分頁）。 */
+ * 範圍；庫存清單接受台股與台指期部位，美股/指數只能加自選類分頁。 */
 function addStockFailureMessage(raw: string, tabKind: string): string {
   const input = normalizeSymbolInput(raw);
   if (isTxAlias(input)) {
-    return tabKind === "holdings"
-      ? `「${input}」是台指期近月，庫存清單只接受台股持股；台指期請加到自選類分頁。`
-      : `台指期報價暫時無法取得，未加入，請稍後再試。`;
+    return `台指期報價暫時無法取得，未加入，請稍後再試。`;
   }
   if (isOtherFuturesAlias(input)) {
     return `「${input}」尚未支援：期貨目前只支援台指期近月（輸入 WTX&、TX 或台指期），小台/微台等其他期貨還不能加入。`;
   }
   if (tabKind === "holdings") {
     return isSupportedSymbolFormat(input) && /^[0-9]/.test(input)
-      ? `查無台股代號 ${input}，未加入。庫存清單只接受台股代號（如 2330、0050）。`
-      : `「${input}」無法加入：庫存清單只接受台股代號（如 2330、0050）；美股、指數、台指期（WTX&）請加到自選類分頁。`;
+      ? `查無台股代號 ${input}，未加入。庫存清單接受台股代號（如 2330、0050）與台指期（WTX&）。`
+      : `「${input}」無法加入：庫存清單接受台股代號（如 2330、0050）與台指期（WTX&）；美股、指數請加到自選類分頁。`;
   }
   return isSupportedSymbolFormat(input)
     ? `查無代號 ${input}，未加入。目前支援台股代號（如 2330）、美股 ticker（如 NVDA）、指數代號（如 ^TWII、^GSPC）與台指期近月（WTX&、TX、台指期）。`
@@ -3016,10 +3014,14 @@ async function buildWidgetSummary(ctx: Ctx): Promise<WidgetSummaryOut> {
   const calcs: RowCalc[] = [];
 
   for (const s of stocks) {
-    if (s.shares == null || s.shares <= 0 || !s.quote) continue;
-    const contribution = s.quote.change != null ? s.shares * s.quote.change : 0;
+    const isFuture = s.instrumentType === "FUTURE";
+    if (s.shares == null || (s.shares <= 0 && !isFuture) || s.shares === 0 || !s.quote) continue;
+    // 期貨今日損益 = 口數（帶多空號）× 點數變化 × 200 元/點；
+    // 保證金未知，不進昨收總市值分母、不假造市值權重。
+    const contribution =
+      s.quote.change != null ? s.shares * s.quote.change * (isFuture ? 200 : 1) : 0;
     todayPnl += contribution;
-    if (s.quote.prevClose != null) prevValue += s.shares * s.quote.prevClose;
+    if (!isFuture && s.quote.prevClose != null) prevValue += s.shares * s.quote.prevClose;
     if (!latestQuoteTime || s.quote.quoteTime > latestQuoteTime) {
       latestQuoteTime = s.quote.quoteTime;
     }
@@ -3031,7 +3033,7 @@ async function buildWidgetSummary(ctx: Ctx): Promise<WidgetSummaryOut> {
       industry: s.industry,
       spark: normalizeIntraday(s.quote.intraday, s.quote.prevClose),
       contribution,
-      marketValue: s.quote.price != null ? s.shares * s.quote.price : 0,
+      marketValue: !isFuture && s.quote.price != null ? s.shares * s.quote.price : 0,
     });
   }
 
@@ -3750,6 +3752,221 @@ async function buildNewsResponse(ctx: Ctx, force: boolean): Promise<NewsResponse
 }
 
 // ---------------------------------------------------------------------------
+// 股票名稱目錄（模糊搜尋）：官方公開資料每日更新、伺服器記憶體快取。
+// 來源：證交所 OpenAPI 上市公司基本資料 t187ap03_L、基金基本資料
+// t187ap47_L（上市 ETF）、櫃買中心 OpenAPI 上櫃公司基本資料
+// mopsfin_t187ap03_O、上櫃股票行情 tpex_mainboard_quotes
+// （補上櫃 ETF 等不在公司基本資料裡的證券）。
+// 全來源失敗時回空清單，UI 退回原本的代號輸入，不報錯。
+// ---------------------------------------------------------------------------
+
+interface DirectoryEntry {
+  code: string;
+  name: string;
+  market: "上市" | "上櫃";
+  kind: "股票" | "ETF";
+  aliases: string[];
+}
+
+interface DirectorySourceDef {
+  url: string;
+  market: "上市" | "上櫃";
+  kind: "股票" | "ETF" | "auto";
+  codeFields: string[];
+  nameFields: string[];
+  aliasFields: string[];
+}
+
+const DIRECTORY_SOURCES: DirectorySourceDef[] = [
+  {
+    url: "https://openapi.twse.com.tw/v1/opendata/t187ap03_L",
+    market: "上市",
+    kind: "股票",
+    codeFields: ["公司代號"],
+    nameFields: ["公司簡稱", "公司名稱"],
+    aliasFields: ["公司名稱", "英文簡稱"],
+  },
+  {
+    url: "https://openapi.twse.com.tw/v1/opendata/t187ap47_L",
+    market: "上市",
+    kind: "ETF",
+    codeFields: ["基金代號"],
+    nameFields: ["基金簡稱", "基金中文名稱"],
+    aliasFields: ["基金中文名稱", "基金英文名稱"],
+  },
+  {
+    url: "https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap03_O",
+    market: "上櫃",
+    kind: "股票",
+    codeFields: ["SecuritiesCompanyCode", "公司代號"],
+    nameFields: [
+      "CompanyAbbreviation",
+      "SecuritiesCompanyAbbreviation",
+      "CompanyShortName",
+      "公司簡稱",
+      "CompanyName",
+      "公司名稱",
+    ],
+    aliasFields: ["CompanyName", "公司名稱", "EnglishAbbreviation", "EnglishName", "英文簡稱"],
+  },
+  {
+    url: "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_quotes",
+    market: "上櫃",
+    kind: "auto",
+    codeFields: ["SecuritiesCompanyCode"],
+    nameFields: ["CompanyName"],
+    aliasFields: [],
+  },
+];
+
+const DIRECTORY_TTL_MS = 24 * 60 * 60_000;
+let directoryCache: { entries: DirectoryEntry[]; fetchedAt: number } | null = null;
+let directoryRefreshInFlight: Promise<DirectoryEntry[]> | null = null;
+let directoryNegativeRetryAt = 0;
+
+function normalizeSearchText(text: string): string {
+  return text
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/臺/g, "台")
+    .replace(/[\s\-_・·.,，、/\\()（）[\]{}*＊]/g, "");
+}
+
+function isSubsequence(query: string, target: string): boolean {
+  let i = 0;
+  for (const ch of target) {
+    if (ch === query[i]) i += 1;
+    if (i >= query.length) return true;
+  }
+  return i >= query.length;
+}
+
+/** 模糊比對排序：代號 > 名稱開頭 > 別名（全名/英文簡稱）> 包含 > 子序列。 */
+function searchDirectory(entries: DirectoryEntry[], rawQuery: string, limit = 8): DirectoryEntry[] {
+  const query = normalizeSearchText(rawQuery.trim());
+  if (!query) return [];
+  const scored: Array<{ entry: DirectoryEntry; score: number }> = [];
+  for (const entry of entries) {
+    const code = entry.code.toLowerCase();
+    const name = normalizeSearchText(entry.name);
+    const aliases = entry.aliases.map(normalizeSearchText).filter(Boolean);
+    let score: number | null = null;
+    if (code === query) score = 0;
+    else if (code.startsWith(query)) score = 1;
+    else if (name === query) score = 2;
+    else if (name.startsWith(query)) score = 3;
+    else if (aliases.some((a) => a === query)) score = 4;
+    else if (aliases.some((a) => a.startsWith(query))) score = 5;
+    else if (name.includes(query)) score = 6;
+    else if (aliases.some((a) => a.includes(query))) score = 7;
+    else if (query.length >= 2 && isSubsequence(query, name)) score = 8;
+    else if (query.length >= 2 && aliases.some((a) => isSubsequence(query, a))) score = 9;
+    if (score != null) scored.push({ entry, score });
+  }
+  scored.sort(
+    (a, b) =>
+      a.score - b.score ||
+      a.entry.name.length - b.entry.name.length ||
+      a.entry.code.localeCompare(b.entry.code),
+  );
+  return scored.slice(0, limit).map((s) => s.entry);
+}
+
+function pickDirectoryString(rec: Record<string, unknown>, fields: string[]): string {
+  for (const field of fields) {
+    const value = rec[field];
+    if (typeof value === "string" && value.trim()) return value.trim();
+  }
+  return "";
+}
+
+async function fetchDirectorySource(source: DirectorySourceDef): Promise<DirectoryEntry[]> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15_000);
+  try {
+    const res = await fetch(source.url, {
+      signal: controller.signal,
+      headers: {
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
+        Accept: "application/json",
+      },
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data: unknown = await res.json();
+    if (!Array.isArray(data)) return [];
+    const entries: DirectoryEntry[] = [];
+    for (const row of data) {
+      if (typeof row !== "object" || row == null) continue;
+      const rec = row as Record<string, unknown>;
+      const code = pickDirectoryString(rec, source.codeFields).toUpperCase();
+      const name = pickDirectoryString(rec, source.nameFields).replace(/\*+$/, "");
+      if (!code || !name) continue;
+      if (!/^[0-9][0-9A-Z]{3,5}$/.test(code)) continue;
+      const aliases = source.aliasFields
+        .map((f) => pickDirectoryString(rec, [f]))
+        .filter((a) => a && a !== name);
+      entries.push({
+        code,
+        name,
+        market: source.market,
+        kind: source.kind === "auto" ? (/^00/.test(code) ? "ETF" : "股票") : source.kind,
+        aliases: [...new Set(aliases)],
+      });
+    }
+    return entries;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function refreshDirectory(): Promise<DirectoryEntry[]> {
+  const results = await Promise.allSettled(DIRECTORY_SOURCES.map(fetchDirectorySource));
+  const seen = new Set<string>();
+  const entries: DirectoryEntry[] = [];
+  for (const result of results) {
+    if (result.status !== "fulfilled") continue;
+    for (const entry of result.value) {
+      const key = `${entry.market}:${entry.code}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      entries.push(entry);
+    }
+  }
+  if (entries.length === 0) {
+    directoryNegativeRetryAt = Date.now() + 5 * 60_000;
+    return directoryCache?.entries ?? [];
+  }
+  directoryCache = { entries, fetchedAt: Date.now() };
+  return entries;
+}
+
+/** 有快取先用（過期背景更新）；從未抓過才等第一次；失敗回空清單不報錯。 */
+async function loadDirectory(): Promise<DirectoryEntry[]> {
+  if (directoryCache && directoryCache.entries.length > 0) {
+    if (
+      Date.now() - directoryCache.fetchedAt >= DIRECTORY_TTL_MS &&
+      !directoryRefreshInFlight
+    ) {
+      directoryRefreshInFlight = refreshDirectory()
+        .catch(() => directoryCache?.entries ?? [])
+        .finally(() => {
+          directoryRefreshInFlight = null;
+        });
+    }
+    return directoryCache.entries;
+  }
+  if (Date.now() < directoryNegativeRetryAt) return [];
+  if (!directoryRefreshInFlight) {
+    directoryRefreshInFlight = refreshDirectory()
+      .catch(() => [])
+      .finally(() => {
+        directoryRefreshInFlight = null;
+      });
+  }
+  return directoryRefreshInFlight;
+}
+
+// ---------------------------------------------------------------------------
 // Actions
 // ---------------------------------------------------------------------------
 
@@ -4202,8 +4419,34 @@ export const Actions = {
     },
   }),
 
+  searchStocks: defineAction({
+    description: "以中文名稱片段、英文簡稱或代號片段模糊搜尋台股（上市+上櫃+ETF），回傳候選名稱/代號/市場別供新增股票時點選；目錄來源失敗時回空清單。",
+    request: z.object({ query: z.string().trim().min(1).max(30) }),
+    response: z.object({
+      results: z.array(
+        z.object({
+          code: z.string(),
+          name: z.string(),
+          market: z.string(),
+          kind: z.string(),
+        }),
+      ),
+    }),
+    async handler(_ctx, args) {
+      const entries = await loadDirectory().catch(() => []);
+      return {
+        results: searchDirectory(entries, args.query).map(({ code, name, market, kind }) => ({
+          code,
+          name,
+          market,
+          kind,
+        })),
+      };
+    },
+  }),
+
   addStock: defineAction({
-    description: "把台股代號、美股 ticker、指數代號或台指期近月（WTX&、TX、台指期）加入指定分頁；向來源驗證，查不到不儲存，同分頁重複會擋下。台指期只能加自選類分頁，庫存清單只接受台股持股。",
+    description: "把台股代號、美股 ticker、指數代號或台指期近月（WTX&、TX、台指期）加入指定分頁；向來源驗證，查不到不儲存，同分頁重複會擋下。庫存清單接受台股持股與台指期部位，美股/指數只能加自選類分頁。",
     request: z.object({
       tabId: z.number().int(),
       code: z.string().trim().min(1).max(15),
@@ -4219,10 +4462,6 @@ export const Actions = {
       const [tab] = await db.select().from(schema.tabs).where(eq(schema.tabs.id, args.tabId)).limit(1);
       if (!tab) throw new Error("找不到這個分頁");
       if (tab.kind === "news") throw new Error("新聞分頁不能加入股票");
-      // 台指期不進庫存損益：加入前先擋下，不浪費報價驗證。
-      if (tab.kind === "holdings" && isTxAlias(normalizeSymbolInput(args.code))) {
-        throw new Error(addStockFailureMessage(args.code, tab.kind));
-      }
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 45_000);
       let resolved: ResolvedSymbol | null = null;
@@ -4232,8 +4471,8 @@ export const Actions = {
         clearTimeout(timer);
       }
       if (!resolved) throw new Error(addStockFailureMessage(args.code, tab.kind));
-      if (tab.kind === "holdings" && !resolved.isTwStock) {
-        throw new Error("庫存清單只接受台股代號；美股、指數與台指期請加到自選類分頁");
+      if (tab.kind === "holdings" && !resolved.isTwStock && !isTxSymbol(resolved.symbol)) {
+        throw new Error("庫存清單接受台股代號與台指期；美股、指數請加到自選類分頁");
       }
       const items = await loadItems(db, tab.id);
       const existing = items.find((i) => i.symbol === resolved.symbol);
@@ -4332,11 +4571,11 @@ export const Actions = {
   }),
 
   setHolding: defineAction({
-    description: "設定或清除庫存清單一支股票的持有股數與成本價（兩者皆空表示清除持股資料）。",
+    description: "設定或清除庫存清單的持股/部位：股票為股數與成本價，台指期為口數（正=多單、負=空單）與進場點數（兩者皆空表示清除）。",
     request: z.object({
       itemId: z.number().int(),
-      shares: z.number().int().min(0).max(100_000_000).nullable(),
-      costPrice: z.number().min(0).max(1_000_000).nullable(),
+      shares: z.number().int().min(-100_000_000).max(100_000_000).nullable(),
+      costPrice: z.number().min(0).max(10_000_000).nullable(),
     }),
     response: okResponse,
     async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
@@ -4349,6 +4588,9 @@ export const Actions = {
       if (!item) throw new Error("找不到這支股票");
       const [tab] = await db.select().from(schema.tabs).where(eq(schema.tabs.id, item.tabId)).limit(1);
       if (tab?.kind !== "holdings") throw new Error("自選類分頁不設定持股與損益");
+      if (args.shares != null && args.shares < 0 && !isTxSymbol(item.symbol)) {
+        throw new Error("只有台指期部位可以用負口數表示空單");
+      }
       await db
         .update(schema.tabItems)
         .set({ shares: args.shares, costPrice: args.costPrice })

@@ -762,11 +762,11 @@ function TwentyDaySection({
 }
 
 function MyHoldingSection({ stock, onEdit }: { stock: StockDetail; onEdit: () => void }) {
-  const pnl = computePnl(stock.shares, stock.costPrice, stock.quote?.price);
+  const pnl = computePnl(stock.shares, stock.costPrice, stock.quote?.price, stock.instrumentType);
   return (
     <section aria-label="我的持股" className="mt-6 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4">
       <div className="flex items-center justify-between">
-        <h2 className="text-base font-semibold">我的持股</h2>
+        <h2 className="text-base font-semibold">{stock.instrumentType === "FUTURE" ? "我的部位" : "我的持股"}</h2>
         <button
           type="button"
           onClick={onEdit}
@@ -777,21 +777,39 @@ function MyHoldingSection({ stock, onEdit }: { stock: StockDetail; onEdit: () =>
         </button>
       </div>
       {pnl ? (
-        <div className="mt-3 grid grid-cols-2 gap-x-4 gap-y-3 sm:grid-cols-3">
-          <Stat label="持有股數" value={`${fmtInt(stock.shares)} 股`} />
-          <Stat label="成本價" value={fmtPrice(stock.costPrice)} />
-          <Stat label="總成本" value={fmtInt(pnl.cost)} />
-          <Stat label="市值" value={fmtInt(pnl.marketValue)} />
-          <div>
-            <div className="text-xs text-[var(--dim)]">未實現損益</div>
-            <div className={`font-mono text-base font-semibold ${trendClass(pnl.pnl)}`}>
-              {fmtSignedInt(pnl.pnl)}（{fmtPct(pnl.pnlPct)}）
+        pnl.isFuture ? (
+          <div className="mt-3 grid grid-cols-2 gap-x-4 gap-y-3 sm:grid-cols-3">
+            <Stat
+              label="部位"
+              value={`${(stock.shares ?? 0) < 0 ? "空單" : "多單"} ${fmtInt(Math.abs(stock.shares ?? 0))} 口`}
+            />
+            <Stat label="進場點數" value={`${fmtInt(stock.costPrice)} 點`} />
+            <div>
+              <div className="text-xs text-[var(--dim)]">未實現損益（200 元/點）</div>
+              <div className={`font-mono text-base font-semibold ${trendClass(pnl.pnl)}`}>
+                {fmtSignedInt(pnl.pnl)}
+              </div>
             </div>
           </div>
-        </div>
+        ) : (
+          <div className="mt-3 grid grid-cols-2 gap-x-4 gap-y-3 sm:grid-cols-3">
+            <Stat label="持有股數" value={`${fmtInt(stock.shares)} 股`} />
+            <Stat label="成本價" value={fmtPrice(stock.costPrice)} />
+            <Stat label="總成本" value={fmtInt(pnl.cost)} />
+            <Stat label="市值" value={fmtInt(pnl.marketValue)} />
+            <div>
+              <div className="text-xs text-[var(--dim)]">未實現損益</div>
+              <div className={`font-mono text-base font-semibold ${trendClass(pnl.pnl)}`}>
+                {fmtSignedInt(pnl.pnl)}（{fmtPct(pnl.pnlPct)}）
+              </div>
+            </div>
+          </div>
+        )
       ) : (
         <p className="mt-2 text-sm text-[var(--dim)]">
-          尚未設定股數與成本價。按 ✎ 填入後，這裡會顯示市值與未實現損益。
+          {stock.instrumentType === "FUTURE"
+            ? "尚未設定口數與進場點數。按 ✎ 填入後，這裡會顯示未實現損益。"
+            : "尚未設定股數與成本價。按 ✎ 填入後，這裡會顯示市值與未實現損益。"}
         </p>
       )}
     </section>

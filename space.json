@@ -1,7 +1,7 @@
 {
   "description": "A Taiwan stock watchlist app for tracking holdings, prices, profit and loss, candlestick charts and institutional investor data.",
   "entry": "client/dist/index.html",
-  "name": "股票看盤",
+  "name": "Moonshot",
   "platformVersion": 33,
   "runtime": "typescript",
   "slug": "gu-piao-kan-pan",

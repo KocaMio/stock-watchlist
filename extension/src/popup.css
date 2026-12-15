@@ -1,0 +1,53 @@
+/* Popup 專屬 compact 樣式：只影響 popup，不改 side panel / 完整分頁。
+   Chrome popup 上限 800×600，取 780×580 留邊距。 */
+html,
+body {
+  width: 780px;
+  height: 580px;
+  margin: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+}
+
+.moonshot-popup {
+  /* 整體縮小一級：字體、標籤、卡片間距一起變小，完整介面不擁擠。 */
+  zoom: 0.88;
+  font-size: 13px;
+  --text-xs: 11px;
+  --text-xs--line-height: 14px;
+  --text-sm: 13px;
+  --text-sm--line-height: 18px;
+  --text-base: 14px;
+  --text-base--line-height: 20px;
+  --text-lg: 16px;
+  --text-lg--line-height: 22px;
+  --text-xl: 18px;
+  --text-xl--line-height: 24px;
+  --text-2xl: 20px;
+  --text-2xl--line-height: 26px;
+}
+
+/* 分頁標籤 / chip 再小一點。 */
+.moonshot-popup [role="tab"] {
+  min-height: 26px;
+  padding: 2px 10px !important;
+  font-size: 12px;
+}
+
+.moonshot-popup button,
+.moonshot-popup [role="button"],
+.moonshot-popup select,
+.moonshot-popup summary,
+.moonshot-popup input:not([type="checkbox"], [type="radio"]) {
+  min-height: 1.75rem;
+}
+
+/* 主內容與卡片間距收緊。 */
+.moonshot-popup main {
+  padding-inline: 12px;
+  padding-bottom: 24px;
+}
+
+.moonshot-popup ul.space-y-2 > li + li {
+  margin-top: 0.375rem !important;
+}
